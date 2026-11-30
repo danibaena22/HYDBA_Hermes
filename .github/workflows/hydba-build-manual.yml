@@ -28,19 +28,34 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.ref }}
+          fetch-depth: ${{ inputs.ref != '' && 0 || 1 }}
 
-      - name: Resolve target commit SHA
+      - name: Resolve target ref and commit SHA
         id: target
+        env:
+          INPUT_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          RESOLVED_SHA="$(git rev-parse HEAD)"
-          echo "sha=${RESOLVED_SHA}" >> "${GITHUB_OUTPUT}"
-          if [ "${RESOLVED_SHA}" != "${{ github.sha }}" ]; then
-            echo "extra_tag=${IMAGE_NAME}:${RESOLVED_SHA}" >> "${GITHUB_OUTPUT}"
-          else
-            echo "extra_tag=" >> "${GITHUB_OUTPUT}"
+          TARGET_REF="$(printf '%s' "${INPUT_REF}" | xargs)"
+          if [ -n "${TARGET_REF}" ]; then
+            git fetch --all --tags --prune
+            BRANCH_NAME="${TARGET_REF#refs/heads/}"
+            TAG_NAME="${TARGET_REF#refs/tags/}"
+            if git show-ref --verify --quiet "refs/remotes/origin/${BRANCH_NAME}"; then
+              git checkout --detach "refs/remotes/origin/${BRANCH_NAME}"
+            elif git show-ref --verify --quiet "refs/tags/${TAG_NAME}"; then
+              git checkout --detach "refs/tags/${TAG_NAME}"
+            elif git rev-parse --verify --quiet "${TARGET_REF}^{commit}" >/dev/null; then
+              git checkout --detach "${TARGET_REF}"
+            else
+              git fetch origin "${TARGET_REF}"
+              git checkout --detach FETCH_HEAD
+            fi
           fi
+          RESOLVED_SHA="$(git rev-parse HEAD)"
+          echo "Resolved commit SHA: ${RESOLVED_SHA}"
+          echo "sha=${RESOLVED_SHA}" >> "${GITHUB_OUTPUT}"
 
       - name: Install uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
@@ -95,9 +110,8 @@ jobs:
           platforms: linux/amd64
           push: true
           build-args: |
-            HERMES_GIT_SHA=${{ steps.target.outputs.sha || github.sha }}
+            HERMES_GIT_SHA=${{ steps.target.outputs.sha }}
           tags: |
-            ${{ env.IMAGE_NAME }}:${{ github.sha }}
-            ${{ steps.target.outputs.extra_tag }}
+            ${{ env.IMAGE_NAME }}:${{ steps.target.outputs.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
