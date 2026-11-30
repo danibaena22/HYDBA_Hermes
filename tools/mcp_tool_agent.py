@@ -54,7 +54,8 @@ def _tool_defs_content_changed(agent, new_defs: list) -> bool:
 
 def _drop_side_agent_tools(agent, new_defs: list, new_names: set) -> tuple:
     from tools.connectors.turn import side_agent_tool_drops
-    drops = side_agent_tool_drops(agent)
+    from tools.hydba_delegation import hydba_crm_tool_drops
+    drops = set(side_agent_tool_drops(agent)) | set(hydba_crm_tool_drops(agent, new_names))
     if not drops:
         return new_defs, new_names
     return [entry for entry in new_defs if _def_name(entry) not in drops], new_names - drops

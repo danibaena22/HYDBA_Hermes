@@ -1633,8 +1633,14 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
     def _execute(next_args: dict) -> Any:
         import model_tools
 
-        with model_tools.suppress_post_tool_call_hook():
-            return model_tools.handle_function_call(
+        from tools.hydba_identity_context import bind_hydba_identity
+
+        with bind_hydba_identity(
+            getattr(agent, "_user_id", None),
+            getattr(agent, "session_id", None) or effective_task_id,
+        ):
+            with model_tools.suppress_post_tool_call_hook():
+                return model_tools.handle_function_call(
                 function_name,
                 next_args,
                 effective_task_id,

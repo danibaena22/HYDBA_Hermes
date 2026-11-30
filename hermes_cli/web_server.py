@@ -658,6 +658,7 @@ async def auth_middleware(request: Request, call_next):
         and not getattr(request.app.state, "auth_required", False)
         and path.startswith("/api/")
         and path not in _PUBLIC_API_PATHS
+        and path != "/api/auth/hydba-one/ws-ticket"
         and not path.startswith("/api/mcp/oauth/callback/")
         and not _has_valid_session_token(request)
         and not _has_valid_query_token(request, path)

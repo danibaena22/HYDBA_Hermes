@@ -1081,7 +1081,9 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     from agent.oneshot_footprint import prune_oneshot_tools
     agent.tools = prune_oneshot_tools(agent.tools or [])
     from tools.connectors.turn import side_agent_tool_drops
-    drops = side_agent_tool_drops(agent)
+    from tools.hydba_delegation import hydba_crm_tool_drops
+    tool_names = {t["function"]["name"] for t in (agent.tools or [])}
+    drops = set(side_agent_tool_drops(agent)) | set(hydba_crm_tool_drops(agent, tool_names))
     if drops:
         agent.tools = [t for t in agent.tools if t["function"]["name"] not in drops]
 

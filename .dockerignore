@@ -115,3 +115,5 @@ plans/
 
 # Frontend build output - generated inside Docker
 hermes_cli/web_dist
+
+/*.patch
