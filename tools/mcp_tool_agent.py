@@ -133,9 +133,12 @@ def refresh_agent_mcp_tools(
     added = _publish_tool_snapshot(
         agent, new_defs, new_names, snapshot_generation=snapshot_generation,
         staged_engine_names=staged_engine_names, content_aware=content_aware, prefix_registered=prefix_registered)
+    from tools.hydba_crm_diagnostics import log_agent_tools_refresh
     if added is None:
+        log_agent_tools_refresh(agent, source="refresh_agent_mcp_tools")
         return set()
     persist_agent_tool_names(agent)  # re-pin so a rebuild after agent-cache eviction restores this order
+    log_agent_tools_refresh(agent, source="refresh_agent_mcp_tools")
     return added
 
 
@@ -183,13 +186,21 @@ def restore_agent_tool_prefix(agent, saved_names: list) -> bool:
     merged, merged_names = _merge_preserving_prefix(saved_defs, fresh_defs, registered_names)
     _reinject_authorized_dynamic_tools(agent, merged, merged_names)
     merged, merged_names = _drop_side_agent_tools(agent, merged, merged_names)
+    from tools.hydba_crm_diagnostics import SEARCH_CUSTOMER_TOOL_NAMES, log_agent_tools_refresh
+    saved_had_search = bool(set(saved_names) & SEARCH_CUSTOMER_TOOL_NAMES)
     with _agent_tools_lock:
         if merged == fresh_defs:
+            log_agent_tools_refresh(
+                agent, source="restore_agent_tool_prefix", saved_had_search=saved_had_search,
+            )
             return False
         agent.tools = merged
         agent.valid_tool_names = merged_names
     if [_def_name(t) for t in merged] != list(saved_names):
         persist_agent_tool_names(agent)
+    log_agent_tools_refresh(
+        agent, source="restore_agent_tool_prefix", saved_had_search=saved_had_search,
+    )
     return True
 
 

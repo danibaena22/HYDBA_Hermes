@@ -1068,6 +1068,10 @@ def _commit_tool_result(
             logging.debug("Tool result (%d chars): %s", len(_log_result), _log_result)
 
     agent._current_tool = None
+    from tools.hydba_crm_diagnostics import record_executor_search_result
+    record_executor_search_result(
+        agent, function_name=function_name, function_result=function_result, is_error=is_error,
+    )
     _status_suffix = " (error)" if is_error else ""
     agent._touch_activity(f"tool completed: {function_name} ({tool_duration:.1f}s){_status_suffix}")
 

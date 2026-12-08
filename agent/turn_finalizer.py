@@ -341,6 +341,13 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
         )
     else:
         logger.info(_diag_msg, *_diag_args)
+    from tools.hydba_crm_diagnostics import log_turn_summary
+    log_turn_summary(
+        agent,
+        tool_turns=_turn_tool_count,
+        api_calls=api_call_count,
+        turn_exit_reason=str(_turn_exit_reason or ""),
+    )
 
 
 def _append_file_mutation_footer(agent, final_response, logger):

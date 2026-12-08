@@ -438,6 +438,8 @@ def _(rid, params: dict) -> dict:
     # Return immediately so Ink can paint; the AIAgent builds right after the flush.
     _schedule_agent_build(sid)
     _schedule_session_cap_enforcement()  # trim detached idle sessions over the cap
+    from tools.hydba_crm_diagnostics import log_session_lifecycle
+    log_session_lifecycle(caller_id, action="create", mode="deferred")
     cwd = _sessions[sid]["cwd"]
     override = session_model_override or {}
     messages = _history_to_messages(history)  # hidden seed rows are not on the wire; count what is (as resume does)
@@ -800,6 +802,10 @@ def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
     # A lazy watch session never owns a run loop — overlay the child-run registry.
     if session.get("agent") is None and _child_run_active(ctx.target):
         payload.update(running=True, status="streaming")
+    from tools.hydba_crm_diagnostics import log_session_lifecycle
+    log_session_lifecycle(
+        _session_auth_user_id(session), action="resume", mode="reuse_live", agent=session.get("agent"),
+    )
     return _ok(ctx.rid, payload)
 
 
@@ -819,6 +825,13 @@ def _resume_response(
                "started_at": record["created_at"] if started_at is None else started_at, "status": status}
     if auto_continue is not None:
         payload["auto_continue"] = auto_continue
+    from tools.hydba_crm_diagnostics import log_session_lifecycle
+    _resume_mode = (
+        "lazy" if ctx.lazy else "eager" if ctx.eager_build else "deferred" if ctx.defer_history else "cold"
+    )
+    log_session_lifecycle(
+        _session_auth_user_id(record), action="resume", mode=_resume_mode, agent=record.get("agent"),
+    )
     return _ok(ctx.rid, _attach_todo_state(payload, record))
 
 
