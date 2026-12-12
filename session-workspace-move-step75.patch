@@ -1,0 +1,527 @@
+diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
+index 233d85d..42d3e3d 100644
+--- a/tui_gateway/methods_session.py
++++ b/tui_gateway/methods_session.py
+@@ -929,6 +929,8 @@ def _(rid, params: dict) -> dict:
+     """Re-home a STORED session's workspace (by ``session_key``; no live agent required). git branch/root are
+     REPLACED (a stale ``git_repo_root`` kept the session under the project it left); a live agent follows even
+     mid-turn (refusing made the UI claim success while state.db kept the old cwd)."""
++    from tui_gateway.ws import WSTransport
++
+     if not (target := _str_param(params, "session_key")):
+         return _err(rid, 4007, "session_key required")
+     if not (raw := _str_param(params, "cwd")):
+@@ -937,29 +939,68 @@ def _(rid, params: dict) -> dict:
+     resolved = os.path.abspath(os.path.expanduser(translate_cwd_for_wsl_backend(raw)))
+     if not os.path.isdir(resolved):
+         return _err(rid, 4017, f"working directory does not exist: {raw}")
+-    # Snapshot under the lock — concurrent RPCs mutate _sessions.
+-    with _sessions_lock:
+-        live_sid, live = next(
+-            ((sid, sess) for sid, sess in list(_sessions.items()) if sess.get("session_key") == target), ("", None))
+-    branch, root = git_probe.branch(resolved), git_probe.common_repo_root(resolved)
++
++    transport = current_transport()
++    caller_id = _transport_auth_user_id(transport)
++    is_external = isinstance(transport, WSTransport) or caller_id is not None
++    if is_external and not caller_id:
++        return _err(rid, 4030, "session access denied")
++
++    profile_home = _profile_home((params.get("profile") or "").strip() or None)
++
+     with _profile_db(params, writer=True) as db:
+         if db is None:
+             return _db_unavailable_error(rid, code=5007)
+-        # A draft has no row yet; the live re-home still applies (row inherits cwd on write).
+-        if not db.get_session(target):
+-            if live is None:
+-                return _err(rid, 4007, "session not found")
+-        else:
++
++        key = db.resolve_session_id(target) if hasattr(db, "resolve_session_id") else target
++        if not key:
++            key = target
++
++        with _sessions_lock:
++            found = _find_live_session_by_key(key, profile_home)
++            if found is None and key != target:
++                found = _find_live_session_by_key(target, profile_home)
++            live_sid, live = found if found is not None else ("", None)
++
++        record = db.get_session(key) if hasattr(db, "get_session") else None
++        if record is None and live is None:
++            return _err(rid, 4007, "session not found")
++
++        if is_external:
++            if record is not None:
++                owner_id = (record.get("user_id") or "").strip() or None
++                if not owner_id or owner_id != caller_id:
++                    return _err(rid, 4030, "session access denied")
++            if live is not None:
++                live_owner = _session_auth_user_id(live)
++                if not live_owner or live_owner != caller_id:
++                    return _err(rid, 4030, "session access denied")
++
++        branch, root = git_probe.branch(resolved), git_probe.common_repo_root(resolved)
++        if record is not None:
+             try:
+-                db.update_session_cwd(target, resolved, branch, root, replace_git_meta=True)
++                db.update_session_cwd(key, resolved, branch, root, replace_git_meta=True)
+             except Exception as e:
+                 return _err(rid, 5007, f"move failed: {e}")
++
+     if live is not None:
+-        try:
+-            _set_session_cwd(live, resolved)
+-        except ValueError as e:
+-            return _err(rid, 4017, str(e))
+-        _emit("session.info", live_sid, _cwd_info(live, resolved, branch=branch))
++        with _sessions_lock:
++            current_live = _sessions.get(live_sid)
++            live_still_valid = (
++                current_live is live
++                and not current_live.get("_finalized")
++            )
++            if live_still_valid and is_external:
++                if _session_auth_user_id(current_live) != caller_id:
++                    return _err(rid, 4030, "session access denied")
++
++        if live_still_valid:
++            try:
++                _set_session_cwd(live, resolved)
++            except ValueError as e:
++                return _err(rid, 4017, str(e))
++            _emit("session.info", live_sid, _cwd_info(live, resolved, branch=branch))
++
+     return _ok(rid, {"cwd": resolved, "branch": branch, "git_repo_root": root})
+ 
+ 
+diff --git a/tests/tui_gateway/test_tui_gateway_server.py b/tests/tui_gateway/test_tui_gateway_server.py
+index 5cc7c04..7dc4378 100644
+--- a/tests/tui_gateway/test_tui_gateway_server.py
++++ b/tests/tui_gateway/test_tui_gateway_server.py
+@@ -21956,6 +21956,424 @@ def test_workspace_move_rehomes_running_session(monkeypatch, tmp_path):
+     assert live.get("explicit_cwd") is True
+ 
+ 
++def _setup_workspace_move_test_env(tmp_path, monkeypatch):
++    from hermes_state import SessionDB
++    home = tmp_path / ".hermes"
++    home.mkdir(parents=True, exist_ok=True)
++    db = SessionDB(db_path=home / "state.db")
++    monkeypatch.setattr(server, "_get_db", lambda: db)
++    monkeypatch.setattr(server, "get_hermes_home", lambda: home)
++    monkeypatch.setattr(server.git_probe, "branch", lambda cwd: "main")
++    monkeypatch.setattr(server.git_probe, "common_repo_root", lambda cwd: str(cwd))
++    monkeypatch.setattr(server, "_register_session_cwd", lambda _session: None)
++    captured_events = []
++    monkeypatch.setattr(server, "_emit", lambda event, sid, data: captured_events.append((event, sid, data)))
++    return db, home, captured_events
++
++
++def test_workspace_move_allowed_for_own_active_session(monkeypatch, tmp_path):
++    """Alice moves her active session: memory updated, event emitted (Req 7.1)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    old_cwd = tmp_path / "alice-old"
++    new_cwd = tmp_path / "alice-new"
++    old_cwd.mkdir()
++    new_cwd.mkdir()
++
++    alice_sock = _LoginSocket("alice")
++    live = {
++        "session_key": "k-alice-active", "cwd": str(old_cwd), "running": False,
++        "auth_user_id": "basic:alice", "transport": alice_sock,
++    }
++    server._sessions["sid-alice-1"] = live
++    db.create_session("k-alice-active", "tui", user_id="basic:alice", cwd=str(old_cwd))
++
++    token = bind_transport(alice_sock)
++    try:
++        resp = server.handle_request({
++            "id": "1",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-alice-active", "cwd": str(new_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" not in resp, resp
++    assert resp["result"]["cwd"] == str(new_cwd)
++    assert live["cwd"] == str(new_cwd)
++    assert live.get("explicit_cwd") is True
++    # DB updated
++    row = db.get_session("k-alice-active")
++    assert row["cwd"] == str(new_cwd)
++    # Event emitted
++    assert any(ev[0] == "session.info" and ev[1] == "sid-alice-1" for ev in events)
++
++
++def test_workspace_move_denied_for_different_user_active(monkeypatch, tmp_path):
++    """Bob tries to move Alice's active session: 4030, no changes (Req 7.2 & 7.11)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    old_cwd = tmp_path / "alice-old"
++    new_cwd = tmp_path / "bob-dest"
++    old_cwd.mkdir()
++    new_cwd.mkdir()
++
++    alice_sock = _LoginSocket("alice")
++    live = {
++        "session_key": "k-alice-active-2", "cwd": str(old_cwd), "running": False,
++        "auth_user_id": "basic:alice", "transport": alice_sock,
++    }
++    server._sessions["sid-alice-2"] = live
++    db.create_session("k-alice-active-2", "tui", user_id="basic:alice", cwd=str(old_cwd))
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp = server.handle_request({
++            "id": "2",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-alice-active-2", "cwd": str(new_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" in resp, resp
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++    # No changes to memory, DB, or events
++    assert live["cwd"] == str(old_cwd)
++    assert db.get_session("k-alice-active-2")["cwd"] == str(old_cwd)
++    assert len(events) == 0
++
++
++def test_workspace_move_allowed_for_own_persisted_session(monkeypatch, tmp_path):
++    """Alice moves her stored session (no live agent running) (Req 7.3)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    old_cwd = tmp_path / "alice-p-old"
++    new_cwd = tmp_path / "alice-p-new"
++    old_cwd.mkdir()
++    new_cwd.mkdir()
++
++    db.create_session("k-alice-stored", "tui", user_id="basic:alice", cwd=str(old_cwd))
++
++    token = bind_transport(_LoginSocket("alice"))
++    try:
++        resp = server.handle_request({
++            "id": "3",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-alice-stored", "cwd": str(new_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" not in resp, resp
++    assert resp["result"]["cwd"] == str(new_cwd)
++    assert db.get_session("k-alice-stored")["cwd"] == str(new_cwd)
++
++
++def test_workspace_move_denied_for_different_user_persisted(monkeypatch, tmp_path):
++    """Bob tries to move Alice's stored session: 4030, DB unchanged (Req 7.4)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    old_cwd = tmp_path / "alice-p2-old"
++    new_cwd = tmp_path / "bob-p2-dest"
++    old_cwd.mkdir()
++    new_cwd.mkdir()
++
++    db.create_session("k-alice-stored-2", "tui", user_id="basic:alice", cwd=str(old_cwd))
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp = server.handle_request({
++            "id": "4",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-alice-stored-2", "cwd": str(new_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" in resp, resp
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++    assert db.get_session("k-alice-stored-2")["cwd"] == str(old_cwd)
++
++
++def test_workspace_move_denied_for_anonymous_websocket(monkeypatch, tmp_path):
++    """Anonymous WebSocket: denied 4030 (Req 7.5)."""
++    from tui_gateway.ws import WSTransport
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    dest_cwd = tmp_path / "dest"
++    dest_cwd.mkdir()
++
++    db.create_session("k-any-session", "tui", user_id="basic:alice", cwd=str(dest_cwd))
++
++    class _AnonWSTransport(WSTransport):
++        def __init__(self):
++            self.auth_identity = None
++            self._closed = False
++        def write(self, frame):
++            return True
++
++    token = bind_transport(_AnonWSTransport())
++    try:
++        resp = server.handle_request({
++            "id": "5",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-any-session", "cwd": str(dest_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" in resp, resp
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++
++
++def test_workspace_move_denied_for_unowned_session_when_external(monkeypatch, tmp_path):
++    """Unowned session (user_id is None): external denial 4030 (Req 7.6)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    dest_cwd = tmp_path / "dest"
++    dest_cwd.mkdir()
++
++    db.create_session("k-unowned-sess", "tui", user_id=None, cwd=str(dest_cwd))
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp = server.handle_request({
++            "id": "6",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-unowned-sess", "cwd": str(dest_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" in resp, resp
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++
++
++def test_workspace_move_internal_caller_compatible(monkeypatch, tmp_path):
++    """Internal caller without transport succeeds on unowned/stored session (Req 7.7)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    old_cwd = tmp_path / "int-old"
++    new_cwd = tmp_path / "int-new"
++    old_cwd.mkdir()
++    new_cwd.mkdir()
++
++    db.create_session("k-internal-sess", "tui", user_id=None, cwd=str(old_cwd))
++
++    resp = server.handle_request({
++        "id": "7",
++        "method": "session.workspace.move",
++        "params": {"session_key": "k-internal-sess", "cwd": str(new_cwd)},
++    })
++
++    assert "error" not in resp, resp
++    assert resp["result"]["cwd"] == str(new_cwd)
++    assert db.get_session("k-internal-sess")["cwd"] == str(new_cwd)
++
++
++def test_workspace_move_nonexistent_session_compatible(monkeypatch, tmp_path):
++    """Non-existent session returns 4007 (Req 7.8)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    dest_cwd = tmp_path / "dest"
++    dest_cwd.mkdir()
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp = server.handle_request({
++            "id": "8",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-missing-sess", "cwd": str(dest_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" in resp, resp
++    assert resp["error"]["code"] == 4007
++    assert "session not found" in resp["error"]["message"]
++
++
++def test_workspace_move_alternative_profile_and_matching_keys(monkeypatch, tmp_path):
++    """Alternative profile and matching keys prevent cross-profile access (Req 7.9)."""
++    from hermes_state import SessionDB
++    db_default, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++
++    sec_home = tmp_path / "profiles" / "sec"
++    sec_home.mkdir(parents=True, exist_ok=True)
++    db_sec = SessionDB(db_path=sec_home / "state.db")
++
++    cwd_default = tmp_path / "cwd-default"
++    cwd_sec = tmp_path / "cwd-sec"
++    new_dest = tmp_path / "cwd-new"
++    for p in (cwd_default, cwd_sec, new_dest):
++        p.mkdir()
++
++    # Both profiles have a session with the exact same key: "shared-key"
++    # In default profile: owned by bob
++    db_default.create_session("shared-key", "tui", user_id="basic:bob", cwd=str(cwd_default))
++    # In sec profile: owned by alice
++    db_sec.create_session("shared-key", "tui", user_id="basic:alice", cwd=str(cwd_sec))
++
++    # Live session in sec profile
++    live_sec = {
++        "session_key": "shared-key", "cwd": str(cwd_sec), "running": False,
++        "auth_user_id": "basic:alice", "profile_home": str(sec_home),
++    }
++    server._sessions["sid-sec"] = live_sec
++
++    # Mock _profile_home to map "sec" to sec_home
++    orig_profile_home = server._profile_home
++    def mock_profile_home(name):
++        if name == "sec":
++            return sec_home
++        return orig_profile_home(name)
++    monkeypatch.setattr(server, "_profile_home", mock_profile_home)
++
++    # Bob tries to move "shared-key" in profile "sec": denied 4030
++    token_bob = bind_transport(_LoginSocket("bob"))
++    try:
++        resp_bob = server.handle_request({
++            "id": "9a",
++            "method": "session.workspace.move",
++            "params": {"session_key": "shared-key", "cwd": str(new_dest), "profile": "sec"},
++        })
++    finally:
++        reset_transport(token_bob)
++
++    assert "error" in resp_bob, resp_bob
++    assert resp_bob["error"]["code"] == 4030
++    assert live_sec["cwd"] == str(cwd_sec)
++    assert db_sec.get_session("shared-key")["cwd"] == str(cwd_sec)
++
++    # Bob moves "shared-key" in default profile: succeeds, sec profile untouched
++    token_bob2 = bind_transport(_LoginSocket("bob"))
++    try:
++        resp_bob2 = server.handle_request({
++            "id": "9b",
++            "method": "session.workspace.move",
++            "params": {"session_key": "shared-key", "cwd": str(new_dest)},
++        })
++    finally:
++        reset_transport(token_bob2)
++
++    assert "error" not in resp_bob2, resp_bob2
++    assert db_default.get_session("shared-key")["cwd"] == str(new_dest)
++    # Sec profile's live session and DB row remain unchanged
++    assert live_sec["cwd"] == str(cwd_sec)
++    assert db_sec.get_session("shared-key")["cwd"] == str(cwd_sec)
++
++
++def test_workspace_move_running_session_updates_memory_and_sqlite(monkeypatch, tmp_path):
++    """Running session owned by Alice: updates SQLite and memory (Req 7.10)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    old_cwd = tmp_path / "running-old"
++    new_cwd = tmp_path / "running-new"
++    old_cwd.mkdir()
++    new_cwd.mkdir()
++
++    alice_sock = _LoginSocket("alice")
++    live = {
++        "session_key": "k-alice-running", "cwd": str(old_cwd), "running": True,
++        "auth_user_id": "basic:alice", "transport": alice_sock,
++    }
++    server._sessions["sid-alice-run"] = live
++    db.create_session("k-alice-running", "tui", user_id="basic:alice", cwd=str(old_cwd))
++
++    token = bind_transport(alice_sock)
++    try:
++        resp = server.handle_request({
++            "id": "10",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-alice-running", "cwd": str(new_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" not in resp, resp
++    assert resp["result"]["cwd"] == str(new_cwd)
++    assert live["cwd"] == str(new_cwd)
++    assert live.get("explicit_cwd") is True
++    assert db.get_session("k-alice-running")["cwd"] == str(new_cwd)
++
++
++def test_workspace_move_concurrency_safe_when_live_session_finalized(monkeypatch, tmp_path):
++    """Concurrency: if live session is finalized/removed between DB check and live update, safe handling (Req 7.12)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    old_cwd = tmp_path / "conc-old"
++    new_cwd = tmp_path / "conc-new"
++    old_cwd.mkdir()
++    new_cwd.mkdir()
++
++    alice_sock = _LoginSocket("alice")
++    live = {
++        "session_key": "k-alice-conc", "cwd": str(old_cwd), "running": False,
++        "auth_user_id": "basic:alice", "transport": alice_sock,
++    }
++    server._sessions["sid-alice-conc"] = live
++    db.create_session("k-alice-conc", "tui", user_id="basic:alice", cwd=str(old_cwd))
++
++    # Hook db.update_session_cwd to simulate live session finalization in the middle of RPC execution
++    orig_update = db.update_session_cwd
++    def hooked_update(*args, **kwargs):
++        live["_finalized"] = True
++        return orig_update(*args, **kwargs)
++    monkeypatch.setattr(db, "update_session_cwd", hooked_update)
++
++    token = bind_transport(alice_sock)
++    try:
++        resp = server.handle_request({
++            "id": "11",
++            "method": "session.workspace.move",
++            "params": {"session_key": "k-alice-conc", "cwd": str(new_cwd)},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" not in resp, resp
++    assert db.get_session("k-alice-conc")["cwd"] == str(new_cwd)
++    # The finalized session in memory was not touched by _set_session_cwd
++    assert live["cwd"] == str(old_cwd)
++
++
++def test_workspace_move_partial_id_resolution_and_authorization(monkeypatch, tmp_path):
++    """Partial session_key resolution preserves ownership check (Req 7.1)."""
++    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
++    old_cwd = tmp_path / "part-old"
++    new_cwd = tmp_path / "part-new"
++    old_cwd.mkdir()
++    new_cwd.mkdir()
++
++    full_id = "sess-alice-uuid-12345678"
++    db.create_session(full_id, "tui", user_id="basic:alice", cwd=str(old_cwd))
++
++    # Bob tries to use partial prefix "sess-alice-uuid": denied 4030
++    token_bob = bind_transport(_LoginSocket("bob"))
++    try:
++        resp_bob = server.handle_request({
++            "id": "12a",
++            "method": "session.workspace.move",
++            "params": {"session_key": "sess-alice-uuid", "cwd": str(new_cwd)},
++        })
++    finally:
++        reset_transport(token_bob)
++
++    assert "error" in resp_bob, resp_bob
++    assert resp_bob["error"]["code"] == 4030
++    assert db.get_session(full_id)["cwd"] == str(old_cwd)
++
++    # Alice uses partial prefix: succeeds
++    token_alice = bind_transport(_LoginSocket("alice"))
++    try:
++        resp_alice = server.handle_request({
++            "id": "12b",
++            "method": "session.workspace.move",
++            "params": {"session_key": "sess-alice-uuid", "cwd": str(new_cwd)},
++        })
++    finally:
++        reset_transport(token_alice)
++
++    assert "error" not in resp_alice, resp_alice
++    assert resp_alice["result"]["cwd"] == str(new_cwd)
++    assert db.get_session(full_id)["cwd"] == str(new_cwd)
++
++
+ def test_load_cfg_raw_sees_replacement_with_pinned_mtime_and_size(monkeypatch, tmp_path):
+     """#111105: the raw-config cache must not serve (and later write back) a stale document after a
+     same-size replacement that keeps the old mtime."""

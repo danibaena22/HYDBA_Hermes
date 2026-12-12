@@ -168,6 +168,40 @@ def apply_stop_gates(
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"
         )
         return verdict
+
+    try:
+        from tools.hydba_crm_response_guard import (
+            HYDBA_CRM_GUARD_SYNTHETIC_FLAG,
+            build_hydba_crm_stop_nudge,
+        )
+
+        _hydba_nudge = build_hydba_crm_stop_nudge(
+            agent, final_response=final_response, messages=messages
+        )
+    except Exception:
+        logger.debug("hydba crm stop-gate check failed", exc_info=True)
+        _hydba_nudge = None
+    if _hydba_nudge:
+        agent._hydba_crm_guard_nudges = getattr(agent, "_hydba_crm_guard_nudges", 0) + 1
+        final_msg["finish_reason"] = "hydba_crm_verification_required"
+        final_msg[HYDBA_CRM_GUARD_SYNTHETIC_FLAG] = True
+        append_message(messages, final_msg)
+        append_message(
+            messages,
+            {"role": "user", "content": _hydba_nudge, HYDBA_CRM_GUARD_SYNTHETIC_FLAG: True},
+        )
+        agent._session_messages = messages
+        logger.info(
+            "HYDBA CRM verification stop-gate nudge issued (attempt %d)",
+            agent._hydba_crm_guard_nudges,
+        )
+        # Never store an unverified progress stall or hallucinated SAP code as a budget fallback.
+        return StopGateVerdict(
+            continue_turn=True,
+            final_response=None,
+            pending_verification_response=None,
+            pending_verification_response_previewed=False,
+        )
     return StopGateVerdict(
         continue_turn=False, final_response=final_response,
         pending_verification_response=pending_verification_response,

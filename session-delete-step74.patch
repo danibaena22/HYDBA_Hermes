@@ -1,0 +1,405 @@
+diff --git a/hermes_state_sessions.py b/hermes_state_sessions.py
+index 8373524..a166bc8 100644
+--- a/hermes_state_sessions.py
++++ b/hermes_state_sessions.py
+@@ -1535,6 +1535,7 @@ class SessionSessionsMixin:
+     def delete_session(
+         self, session_id: str, sessions_dir: Optional[Path] = None,
+         expected_delete_ids: Optional[List[str]] = None,
++        expected_user_id: Optional[str] = None,
+     ) -> bool:
+         """Delete a session and its messages; delegate children cascade, branch/compression children
+         are orphaned. *expected_delete_ids*: proceed only if parent + delegate cascade still equals that
+@@ -1542,12 +1543,25 @@ class SessionSessionsMixin:
+         removed_ids: List[str] = []
+         expected_ids = set(expected_delete_ids) if expected_delete_ids is not None else None
+         def _do(conn):
+-            if conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone() is None:
++            row = conn.execute("SELECT user_id FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
++            if row is None:
+                 return False
++            if expected_user_id is not None:
++                actual_user = str(row["user_id"] or "").strip()
++                if not actual_user or actual_user != expected_user_id:
++                    return False
++            delegate_child_ids = _collect_delegate_child_ids(conn, [session_id])
+             if expected_ids is not None and expected_ids != {
+-                session_id, *_collect_delegate_child_ids(conn, [session_id])
++                session_id, *delegate_child_ids
+             }:
+                 return False
++            if expected_user_id is not None and delegate_child_ids:
++                for chunk in _id_chunks(delegate_child_ids):
++                    ph = _session_ids_placeholders(chunk)
++                    for c_row in conn.execute(f"SELECT user_id FROM sessions WHERE id IN ({ph})", chunk).fetchall():
++                        c_user = str(c_row["user_id"] or "").strip()
++                        if not c_user or c_user != expected_user_id:
++                            return False
+             removed_ids.extend(_delete_delegate_children(conn, [session_id]))
+             conn.execute(  # orphan remaining children (branches) so FK is satisfied
+                 "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (session_id,),
+diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
+index 233d85d..7781e35 100644
+--- a/tui_gateway/methods_session.py
++++ b/tui_gateway/methods_session.py
+@@ -995,6 +995,9 @@ def _(rid, params: dict, session: dict) -> dict:
+ @method("session.delete")
+ def _(rid, params: dict) -> dict:
+     """Delete a stored session + transcripts; refused while live here (FK trips on the agent's next flush)."""
++    import inspect
++    from tui_gateway.ws import WSTransport
++
+     if not (target := params.get("session_id", "")):
+         return _err(rid, 4006, "session_id required")
+     snapshot, err = _snapshot_sessions(rid)
+@@ -1002,13 +1005,54 @@ def _(rid, params: dict) -> dict:
+         return err
+     if any(s.get("session_key") == target for _sid, s in snapshot):
+         return _err(rid, 4023, "cannot delete an active session")
++
++    transport = current_transport()
++    caller_id = _transport_auth_user_id(transport)
++    is_external = isinstance(transport, WSTransport) or caller_id is not None
++    if is_external and not caller_id:
++        return _err(rid, 4030, "session access denied")
++
+     profile_home = _profile_home((params.get("profile") or "").strip() or None)
+     with _profile_db(params, writer=True) as db:
+         if db is None:
+             return _db_unavailable_error(rid, code=5036)
+         try:
++            key = db.resolve_session_id(target) if hasattr(db, "resolve_session_id") else target
++            if not key:
++                return _err(rid, 4007, "session not found")
++            if any(s.get("session_key") == key for _sid, s in snapshot):
++                return _err(rid, 4023, "cannot delete an active session")
++
++            record = db.get_session(key) if hasattr(db, "get_session") else None
++            if is_external:
++                if record is None:
++                    return _err(rid, 4007, "session not found")
++                owner_id = (record.get("user_id") or "").strip() or None
++                if not owner_id or owner_id != caller_id:
++                    return _err(rid, 4030, "session access denied")
++                targets = [key]
++                if hasattr(db, "get_session_delete_targets"):
++                    targets = db.get_session_delete_targets(key)
++                    for tid in targets:
++                        if tid != key:
++                            c_rec = db.get_session(tid) if hasattr(db, "get_session") else None
++                            c_owner = (c_rec.get("user_id") or "").strip() or None if c_rec else None
++                            if not c_owner or c_owner != caller_id:
++                                return _err(rid, 4030, "session access denied")
++            else:
++                if hasattr(db, "get_session") and record is None:
++                    return _err(rid, 4007, "session not found")
++                targets = db.get_session_delete_targets(key) if hasattr(db, "get_session_delete_targets") else [key]
++
+             home = Path(profile_home) if profile_home is not None else get_hermes_home()
+-            deleted = db.delete_session(target, sessions_dir=home / "sessions")
++            del_kwargs = {}
++            sig = inspect.signature(db.delete_session)
++            if "expected_delete_ids" in sig.parameters:
++                del_kwargs["expected_delete_ids"] = targets
++            if "expected_user_id" in sig.parameters and is_external:
++                del_kwargs["expected_user_id"] = caller_id
++
++            deleted = db.delete_session(key, sessions_dir=home / "sessions", **del_kwargs)
+         except Exception as e:
+             return _err(rid, 5036, f"delete failed: {e}")
+     return _ok(rid, {"deleted": target}) if deleted else _err(rid, 4007, "session not found")
+diff --git a/tests/tui_gateway/test_tui_gateway_server.py b/tests/tui_gateway/test_tui_gateway_server.py
+index 5cc7c04..f7326c3 100644
+--- a/tests/tui_gateway/test_tui_gateway_server.py
++++ b/tests/tui_gateway/test_tui_gateway_server.py
+@@ -15026,6 +15026,290 @@ def test_session_delete_success_returns_deleted_id(monkeypatch):
+     assert str(captured["sessions_dir"]).endswith("sessions")
+ 
+ 
++def _setup_session_delete_test_env(tmp_path, monkeypatch):
++    from hermes_state import SessionDB
++    home = tmp_path / ".hermes"
++    home.mkdir(parents=True, exist_ok=True)
++    sessions_dir = home / "sessions"
++    sessions_dir.mkdir(parents=True, exist_ok=True)
++    db = SessionDB(db_path=home / "state.db")
++    monkeypatch.setattr(server, "_get_db", lambda: db)
++    monkeypatch.setattr(server, "get_hermes_home", lambda: home)
++    return db, home, sessions_dir
++
++
++def test_session_delete_allowed_for_session_owner(monkeypatch, tmp_path):
++    """Alice can delete her own stored session and transcripts (Req 6.1)."""
++    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
++    db.create_session("sess-alice-own", "tui", user_id="basic:alice")
++    f_json = sessions_dir / "sess-alice-own.json"
++    f_jsonl = sessions_dir / "sess-alice-own.jsonl"
++    f_json.write_text('{"test": 1}', encoding="utf-8")
++    f_jsonl.write_text('{"msg": "hi"}\n', encoding="utf-8")
++
++    token = bind_transport(_LoginSocket("alice"))
++    try:
++        resp = server.handle_request({
++            "id": "req-alice-del",
++            "method": "session.delete",
++            "params": {"session_id": "sess-alice-own"},
++        })
++    finally:
++        reset_transport(token)
++
++    assert resp.get("error") is None
++    assert resp.get("result") == {"deleted": "sess-alice-own"}
++    assert db.get_session("sess-alice-own") is None
++    assert not f_json.exists()
++    assert not f_jsonl.exists()
++
++
++def test_session_delete_denied_for_different_user(monkeypatch, tmp_path):
++    """Bob cannot delete Alice's session; row and transcripts stay intact (Req 6.2 & 6.3)."""
++    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
++    db.create_session("sess-alice-target", "tui", user_id="basic:alice")
++    f_json = sessions_dir / "sess-alice-target.json"
++    f_jsonl = sessions_dir / "sess-alice-target.jsonl"
++    f_json.write_text('{"content": "sensitive"}', encoding="utf-8")
++    f_jsonl.write_text('{"line": 1}\n', encoding="utf-8")
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp = server.handle_request({
++            "id": "req-bob-del",
++            "method": "session.delete",
++            "params": {"session_id": "sess-alice-target"},
++        })
++    finally:
++        reset_transport(token)
++
++    assert resp.get("error") is not None
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++    assert db.get_session("sess-alice-target") is not None
++    assert f_json.exists()
++    assert f_json.read_text(encoding="utf-8") == '{"content": "sensitive"}'
++    assert f_jsonl.exists()
++
++
++def test_session_delete_denied_for_unowned_session_when_external(monkeypatch, tmp_path):
++    """Unowned session (user_id is None) is denied for external callers (Req 6.4)."""
++    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
++    db.create_session("sess-unowned", "tui", user_id=None)
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp = server.handle_request({
++            "id": "req-bob-unowned",
++            "method": "session.delete",
++            "params": {"session_id": "sess-unowned"},
++        })
++    finally:
++        reset_transport(token)
++
++    assert resp.get("error") is not None
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++    assert db.get_session("sess-unowned") is not None
++
++
++def test_session_delete_denied_for_anonymous_websocket(monkeypatch, tmp_path):
++    """Anonymous WebSocket connection is denied even with existing session (Req 6.5)."""
++    from tui_gateway.ws import WSTransport
++    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
++    db.create_session("sess-anon-ws-target", "tui", user_id="basic:alice")
++
++    class _AnonWSTransport(WSTransport):
++        def __init__(self):
++            self.auth_identity = None
++            self._closed = False
++        def write(self, frame):
++            return True
++
++    token = bind_transport(_AnonWSTransport())
++    try:
++        resp = server.handle_request({
++            "id": "req-anon-ws-del",
++            "method": "session.delete",
++            "params": {"session_id": "sess-anon-ws-target"},
++        })
++    finally:
++        reset_transport(token)
++
++    assert resp.get("error") is not None
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++    assert db.get_session("sess-anon-ws-target") is not None
++
++
++def test_session_delete_nonexistent_session_compatible(monkeypatch, tmp_path):
++    """Missing session returns 4007 for both external and internal callers (Req 6.6)."""
++    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp_ext = server.handle_request({
++            "id": "req-missing-ext",
++            "method": "session.delete",
++            "params": {"session_id": "ghost-xyz"},
++        })
++    finally:
++        reset_transport(token)
++
++    assert resp_ext.get("error") is not None
++    assert resp_ext["error"]["code"] == 4007
++
++    resp_int = server.handle_request({
++        "id": "req-missing-int",
++        "method": "session.delete",
++        "params": {"session_id": "ghost-xyz"},
++    })
++    assert resp_int.get("error") is not None
++    assert resp_int["error"]["code"] == 4007
++
++
++def test_session_delete_internal_caller_compatible(monkeypatch, tmp_path):
++    """Internal caller without transport can delete stored sessions (Req 6.7)."""
++    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
++    db.create_session("sess-internal-own", "tui", user_id="basic:alice")
++
++    resp = server.handle_request({
++        "id": "req-int-del",
++        "method": "session.delete",
++        "params": {"session_id": "sess-internal-own"},
++    })
++    assert resp.get("error") is None
++    assert resp.get("result") == {"deleted": "sess-internal-own"}
++    assert db.get_session("sess-internal-own") is None
++
++
++def test_session_delete_partial_id_and_alternative_profile(monkeypatch, tmp_path):
++    """Partial ID and profile selection cannot bypass authorization (Req 6.8)."""
++    from hermes_state import SessionDB
++    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
++
++    # 1. Partial ID check
++    db.create_session("20261028_120000_alice_long_id", "tui", user_id="basic:alice")
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp_bob = server.handle_request({
++            "id": "req-partial-bob",
++            "method": "session.delete",
++            "params": {"session_id": "20261028_120000_a"},
++        })
++    finally:
++        reset_transport(token)
++
++    assert resp_bob.get("error") is not None
++    assert resp_bob["error"]["code"] == 4030
++    assert db.get_session("20261028_120000_alice_long_id") is not None
++
++    token_alice = bind_transport(_LoginSocket("alice"))
++    try:
++        resp_alice = server.handle_request({
++            "id": "req-partial-alice",
++            "method": "session.delete",
++            "params": {"session_id": "20261028_120000_a"},
++        })
++    finally:
++        reset_transport(token_alice)
++
++    assert resp_alice.get("error") is None
++    assert resp_alice.get("result") == {"deleted": "20261028_120000_a"}
++    assert db.get_session("20261028_120000_alice_long_id") is None
++
++    # 2. Alternative profile check
++    worker_home = home / "profiles" / "worker"
++    worker_home.mkdir(parents=True, exist_ok=True)
++    (worker_home / "sessions").mkdir(parents=True, exist_ok=True)
++    worker_db = SessionDB(db_path=worker_home / "state.db")
++    worker_db.create_session("sess-worker-alice", "tui", user_id="basic:alice")
++
++    monkeypatch.setattr(server, "_profile_home", lambda p: worker_home if p == "worker" else None)
++
++    token_bob2 = bind_transport(_LoginSocket("bob"))
++    try:
++        resp_prof_bob = server.handle_request({
++            "id": "req-prof-bob",
++            "method": "session.delete",
++            "params": {"session_id": "sess-worker-alice", "profile": "worker"},
++        })
++    finally:
++        reset_transport(token_bob2)
++
++    assert resp_prof_bob.get("error") is not None
++    assert resp_prof_bob["error"]["code"] == 4030
++    assert worker_db.get_session("sess-worker-alice") is not None
++
++    token_alice2 = bind_transport(_LoginSocket("alice"))
++    try:
++        resp_prof_alice = server.handle_request({
++            "id": "req-prof-alice",
++            "method": "session.delete",
++            "params": {"session_id": "sess-worker-alice", "profile": "worker"},
++        })
++    finally:
++        reset_transport(token_alice2)
++
++    assert resp_prof_alice.get("error") is None
++    assert resp_prof_alice.get("result") == {"deleted": "sess-worker-alice"}
++    assert worker_db.get_session("sess-worker-alice") is None
++
++
++def test_session_delete_delegate_cascade_prevents_cross_deletion(monkeypatch, tmp_path):
++    """Delegate child cascade prevents cross-user deletion (Req 6.9)."""
++    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
++
++    # Alice owns parent, Bob owns delegate child
++    db.create_session("parent-alice", "tui", user_id="basic:alice")
++    db.create_session(
++        "child-bob", "tui", user_id="basic:bob",
++        parent_session_id="parent-alice",
++        model_config={"_delegate_from": "parent-alice"},
++    )
++
++    token_alice = bind_transport(_LoginSocket("alice"))
++    try:
++        resp_cross = server.handle_request({
++            "id": "req-alice-cross",
++            "method": "session.delete",
++            "params": {"session_id": "parent-alice"},
++        })
++    finally:
++        reset_transport(token_alice)
++
++    # Denied because child-bob belongs to Bob!
++    assert resp_cross.get("error") is not None
++    assert resp_cross["error"]["code"] == 4030
++    assert "session access denied" in resp_cross["error"]["message"]
++    assert db.get_session("parent-alice") is not None
++    assert db.get_session("child-bob") is not None
++
++    # Now Alice owns parent-2 and child-alice-2
++    db.create_session("parent-alice-2", "tui", user_id="basic:alice")
++    db.create_session(
++        "child-alice-2", "tui", user_id="basic:alice",
++        parent_session_id="parent-alice-2",
++        model_config={"_delegate_from": "parent-alice-2"},
++    )
++
++    token_alice2 = bind_transport(_LoginSocket("alice"))
++    try:
++        resp_ok = server.handle_request({
++            "id": "req-alice-cascade-ok",
++            "method": "session.delete",
++            "params": {"session_id": "parent-alice-2"},
++        })
++    finally:
++        reset_transport(token_alice2)
++
++    assert resp_ok.get("error") is None
++    assert resp_ok.get("result") == {"deleted": "parent-alice-2"}
++    assert db.get_session("parent-alice-2") is None
++    assert db.get_session("child-alice-2") is None
++
++
+ 
+ 
+ # --------------------------------------------------------------------------

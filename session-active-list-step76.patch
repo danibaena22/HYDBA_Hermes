@@ -1,0 +1,468 @@
+diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
+index 233d85d..82cb802 100644
+--- a/tui_gateway/methods_session.py
++++ b/tui_gateway/methods_session.py
+@@ -966,14 +966,34 @@ def _(rid, params: dict) -> dict:
+ @method("session.active_list")
+ def _(rid, params: dict) -> dict:
+     """Live TUI sessions in this process (not a DB browser)."""
++    from tui_gateway.ws import WSTransport
++
++    transport = current_transport()
++    caller_id = _transport_auth_user_id(transport)
++    is_external = isinstance(transport, WSTransport) or caller_id is not None
++    if is_external and not caller_id:
++        return _err(rid, 4030, "session access denied")
++
+     snapshot, err = _snapshot_sessions(rid)
+     if err:
+         return err
++
+     current = str(params.get("current_session_id") or "")
++
++    filtered = []
++    for sid, session in snapshot:
++        if session.get("_finalized"):
++            continue
++        if is_external:
++            owner_id = _session_auth_user_id(session)
++            if not owner_id or owner_id != caller_id:
++                continue
++        filtered.append((sid, session))
++
+     # ``_finalized`` sessions linger until the reaper pops them (they inflated the footer). Do NOT filter on
+     # the WS-detached sentinel: detached is attachable until grace-reap, and ``hermes --tui`` rides stdio.
+     # Keep insertion order (focused must not jump).
+-    rows = [_session_live_item(sid, session, current) for sid, session in snapshot if not session.get("_finalized")]
++    rows = [_session_live_item(sid, session, current) for sid, session in filtered]
+     return _ok(rid, {"sessions": rows})
+ 
+ 
+diff --git a/tests/tui_gateway/test_tui_gateway_server.py b/tests/tui_gateway/test_tui_gateway_server.py
+index 5cc7c04..ef2b461 100644
+--- a/tests/tui_gateway/test_tui_gateway_server.py
++++ b/tests/tui_gateway/test_tui_gateway_server.py
+@@ -16676,6 +16676,423 @@ def test_session_active_list_excludes_finalized_sessions(monkeypatch):
+     assert [row["id"] for row in session_rows] == ["sid-live"]
+ 
+ 
++def test_session_active_list_isolation_alice_and_bob(monkeypatch):
++    """Alice receives only her sessions, Bob receives only his sessions, no leaks (Req 7.1, 7.2, 7.3)."""
++    class _DB:
++        def get_session_title(self, key):
++            return f"Title-{key}"
++
++    previous_sessions = dict(server._sessions)
++    server._sessions.clear()
++    monkeypatch.setattr(server, "_get_db", lambda: _DB())
++
++    server._sessions["sid-alice-1"] = _session(
++        agent=types.SimpleNamespace(model="model-alice-1"),
++        history=[{"role": "user", "content": "alice secret plan 1"}],
++        session_key="key-alice-1",
++        created_at=10.0,
++        last_active=20.0,
++        auth_user_id="basic:alice",
++    )
++    server._sessions["sid-bob-1"] = _session(
++        agent=types.SimpleNamespace(model="model-bob-1"),
++        history=[{"role": "user", "content": "bob secret database 1"}],
++        session_key="key-bob-1",
++        created_at=15.0,
++        last_active=25.0,
++        auth_user_id="basic:bob",
++    )
++    server._sessions["sid-alice-2"] = _session(
++        agent=types.SimpleNamespace(model="model-alice-2"),
++        history=[{"role": "user", "content": "alice secret plan 2"}],
++        session_key="key-alice-2",
++        created_at=30.0,
++        last_active=40.0,
++        auth_user_id="basic:alice",
++    )
++
++    try:
++        # Alice requests active_list
++        token_alice = bind_transport(_LoginSocket("alice"))
++        try:
++            resp_alice = server.handle_request({
++                "id": "1",
++                "method": "session.active_list",
++                "params": {},
++            })
++        finally:
++            reset_transport(token_alice)
++
++        assert "result" in resp_alice, resp_alice
++        alice_rows = resp_alice["result"]["sessions"]
++        # Alice gets only her sessions
++        assert [r["id"] for r in alice_rows] == ["sid-alice-1", "sid-alice-2"]
++        # Alice gets NO information about Bob (Req 7.3)
++        assert not any("bob" in r["id"] or "bob" in r["preview"] or "bob" in r["session_key"] or "bob" in r["title"] for r in alice_rows)
++
++        # Bob requests active_list
++        token_bob = bind_transport(_LoginSocket("bob"))
++        try:
++            resp_bob = server.handle_request({
++                "id": "2",
++                "method": "session.active_list",
++                "params": {},
++            })
++        finally:
++            reset_transport(token_bob)
++
++        assert "result" in resp_bob, resp_bob
++        bob_rows = resp_bob["result"]["sessions"]
++        # Bob gets only his sessions (Req 7.2)
++        assert [r["id"] for r in bob_rows] == ["sid-bob-1"]
++        assert not any("alice" in r["id"] or "alice" in r["preview"] or "alice" in r["session_key"] or "alice" in r["title"] for r in bob_rows)
++    finally:
++        server._sessions.clear()
++        server._sessions.update(previous_sessions)
++
++
++def test_session_active_list_denied_for_anonymous_websocket():
++    """Anonymous WebSocket receives 4030 session access denied (Req 7.4)."""
++    from tui_gateway.ws import WSTransport
++
++    class _AnonWSTransport(WSTransport):
++        def __init__(self):
++            self.auth_identity = None
++            self._closed = False
++        def write(self, frame):
++            return True
++
++    token = bind_transport(_AnonWSTransport())
++    try:
++        resp = server.handle_request({
++            "id": "3",
++            "method": "session.active_list",
++            "params": {},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" in resp, resp
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++
++
++def test_session_active_list_unowned_and_finalized_sessions_excluded(monkeypatch):
++    """Unowned sessions are excluded for external callers, and finalized sessions remain excluded (Req 7.5, 7.6)."""
++    class _DB:
++        def get_session_title(self, key):
++            return f"Title-{key}"
++
++    previous_sessions = dict(server._sessions)
++    server._sessions.clear()
++    monkeypatch.setattr(server, "_get_db", lambda: _DB())
++
++    server._sessions["sid-alice-live"] = _session(
++        agent=types.SimpleNamespace(model="m1"),
++        history=[{"role": "user", "content": "alice"}],
++        session_key="k-alice",
++        created_at=10.0,
++        last_active=20.0,
++        auth_user_id="basic:alice",
++    )
++    server._sessions["sid-unowned"] = _session(
++        agent=types.SimpleNamespace(model="m2"),
++        history=[{"role": "user", "content": "unowned"}],
++        session_key="k-unowned",
++        created_at=12.0,
++        last_active=22.0,
++        auth_user_id=None,
++    )
++    finalized_alice = _session(
++        agent=types.SimpleNamespace(model="m3"),
++        history=[{"role": "user", "content": "finalized"}],
++        session_key="k-finalized",
++        created_at=14.0,
++        last_active=24.0,
++        auth_user_id="basic:alice",
++    )
++    finalized_alice["_finalized"] = True
++    server._sessions["sid-finalized"] = finalized_alice
++
++    try:
++        token = bind_transport(_LoginSocket("alice"))
++        try:
++            resp = server.handle_request({
++                "id": "4",
++                "method": "session.active_list",
++                "params": {},
++            })
++        finally:
++            reset_transport(token)
++
++        assert "result" in resp, resp
++        rows = resp["result"]["sessions"]
++        # Only non-finalized session belonging to Alice is returned; unowned and finalized are excluded
++        assert [r["id"] for r in rows] == ["sid-alice-live"]
++    finally:
++        server._sessions.clear()
++        server._sessions.update(previous_sessions)
++
++
++def test_session_active_list_preserves_insertion_order(monkeypatch):
++    """Active list preserves original insertion order of sessions (Req 7.7)."""
++    class _DB:
++        def get_session_title(self, key):
++            return f"Title-{key}"
++
++    previous_sessions = dict(server._sessions)
++    server._sessions.clear()
++    monkeypatch.setattr(server, "_get_db", lambda: _DB())
++
++    keys = ["session-c", "session-a", "session-b", "session-d"]
++    for idx, k in enumerate(keys):
++        server._sessions[k] = _session(
++            agent=types.SimpleNamespace(model=f"m-{k}"),
++            history=[{"role": "user", "content": f"msg {k}"}],
++            session_key=k,
++            created_at=float(idx * 10),
++            last_active=float(idx * 20),
++            auth_user_id="basic:alice",
++        )
++
++    try:
++        token = bind_transport(_LoginSocket("alice"))
++        try:
++            resp = server.handle_request({
++                "id": "5",
++                "method": "session.active_list",
++                "params": {},
++            })
++        finally:
++            reset_transport(token)
++
++        assert "result" in resp, resp
++        rows = resp["result"]["sessions"]
++        assert [r["id"] for r in rows] == keys
++    finally:
++        server._sessions.clear()
++        server._sessions.update(previous_sessions)
++
++
++def test_session_active_list_includes_disconnected_own_session(monkeypatch):
++    """A user's own session with a disconnected transport sentinel remains visible (Req 7.8)."""
++    class _DB:
++        def get_session_title(self, key):
++            return f"Title-{key}"
++
++    previous_sessions = dict(server._sessions)
++    server._sessions.clear()
++    monkeypatch.setattr(server, "_get_db", lambda: _DB())
++
++    # Session with WS-detached / closed transport sentinel, but auth_user_id intact
++    disconnected_sess = _session(
++        agent=types.SimpleNamespace(model="m-disc"),
++        history=[{"role": "user", "content": "hi"}],
++        session_key="k-disc",
++        created_at=10.0,
++        last_active=20.0,
++        auth_user_id="basic:alice",
++    )
++    disconnected_sess["transport"] = None
++    server._sessions["sid-disc"] = disconnected_sess
++
++    try:
++        token = bind_transport(_LoginSocket("alice"))
++        try:
++            resp = server.handle_request({
++                "id": "6",
++                "method": "session.active_list",
++                "params": {},
++            })
++        finally:
++            reset_transport(token)
++
++        assert "result" in resp, resp
++        rows = resp["result"]["sessions"]
++        assert [r["id"] for r in rows] == ["sid-disc"]
++    finally:
++        server._sessions.clear()
++        server._sessions.update(previous_sessions)
++
++
++def test_session_active_list_foreign_current_session_id_no_leak(monkeypatch):
++    """Passing a foreign current_session_id leaks no info and sets current=False on all (Req 7.9)."""
++    class _DB:
++        def get_session_title(self, key):
++            return f"Title-{key}"
++
++    previous_sessions = dict(server._sessions)
++    server._sessions.clear()
++    monkeypatch.setattr(server, "_get_db", lambda: _DB())
++
++    server._sessions["sid-alice"] = _session(
++        agent=types.SimpleNamespace(model="m-alice"),
++        history=[{"role": "user", "content": "alice"}],
++        session_key="k-alice",
++        created_at=10.0,
++        last_active=20.0,
++        auth_user_id="basic:alice",
++    )
++    server._sessions["sid-bob"] = _session(
++        agent=types.SimpleNamespace(model="m-bob"),
++        history=[{"role": "user", "content": "bob"}],
++        session_key="k-bob",
++        created_at=15.0,
++        last_active=25.0,
++        auth_user_id="basic:bob",
++    )
++
++    try:
++        token = bind_transport(_LoginSocket("alice"))
++        try:
++            resp = server.handle_request({
++                "id": "7",
++                "method": "session.active_list",
++                "params": {"current_session_id": "sid-bob"},
++            })
++        finally:
++            reset_transport(token)
++
++        assert "result" in resp, resp
++        rows = resp["result"]["sessions"]
++        assert [r["id"] for r in rows] == ["sid-alice"]
++        assert rows[0]["current"] is False
++    finally:
++        server._sessions.clear()
++        server._sessions.update(previous_sessions)
++
++
++def test_session_active_list_internal_caller_compatible(monkeypatch):
++    """Internal caller without transport sees all non-finalized sessions (Req 7.10)."""
++    class _DB:
++        def get_session_title(self, key):
++            return f"Title-{key}"
++
++    previous_sessions = dict(server._sessions)
++    server._sessions.clear()
++    monkeypatch.setattr(server, "_get_db", lambda: _DB())
++
++    server._sessions["sid-1"] = _session(
++        agent=types.SimpleNamespace(model="m1"),
++        history=[{"role": "user", "content": "1"}],
++        session_key="k1",
++        created_at=10.0,
++        last_active=20.0,
++        auth_user_id="basic:alice",
++    )
++    server._sessions["sid-2"] = _session(
++        agent=types.SimpleNamespace(model="m2"),
++        history=[{"role": "user", "content": "2"}],
++        session_key="k2",
++        created_at=15.0,
++        last_active=25.0,
++        auth_user_id="basic:bob",
++    )
++    server._sessions["sid-3"] = _session(
++        agent=types.SimpleNamespace(model="m3"),
++        history=[{"role": "user", "content": "3"}],
++        session_key="k3",
++        created_at=20.0,
++        last_active=30.0,
++        auth_user_id=None,
++    )
++
++    try:
++        resp = server.handle_request({
++            "id": "8",
++            "method": "session.active_list",
++            "params": {},
++        })
++
++        assert "result" in resp, resp
++        rows = resp["result"]["sessions"]
++        assert [r["id"] for r in rows] == ["sid-1", "sid-2", "sid-3"]
++    finally:
++        server._sessions.clear()
++        server._sessions.update(previous_sessions)
++
++
++def test_session_active_list_snapshot_failure_preserves_5036(monkeypatch):
++    """When _snapshot_sessions fails, 5036 error is returned (Req 7.11)."""
++    monkeypatch.setattr(server, "_snapshot_sessions", lambda rid: (None, server._err(rid, 5036, "snapshot broken")))
++
++    # Authenticated external caller
++    token = bind_transport(_LoginSocket("alice"))
++    try:
++        resp_ext = server.handle_request({
++            "id": "9a",
++            "method": "session.active_list",
++            "params": {},
++        })
++    finally:
++        reset_transport(token)
++
++    assert "error" in resp_ext, resp_ext
++    assert resp_ext["error"]["code"] == 5036
++
++    # Internal caller
++    resp_int = server.handle_request({
++        "id": "9b",
++        "method": "session.active_list",
++        "params": {},
++    })
++    assert "error" in resp_int, resp_int
++    assert resp_int["error"]["code"] == 5036
++
++
++def test_session_active_list_session_live_item_not_called_for_foreign_sessions(monkeypatch):
++    """_session_live_item is strictly not called for other users' sessions (Req 7.12)."""
++    class _DB:
++        def get_session_title(self, key):
++            return f"Title-{key}"
++
++    previous_sessions = dict(server._sessions)
++    server._sessions.clear()
++    monkeypatch.setattr(server, "_get_db", lambda: _DB())
++
++    server._sessions["sid-alice"] = _session(
++        agent=types.SimpleNamespace(model="m-alice"),
++        history=[{"role": "user", "content": "alice"}],
++        session_key="k-alice",
++        created_at=10.0,
++        last_active=20.0,
++        auth_user_id="basic:alice",
++    )
++    server._sessions["sid-bob"] = _session(
++        agent=types.SimpleNamespace(model="m-bob"),
++        history=[{"role": "user", "content": "bob"}],
++        session_key="k-bob",
++        created_at=15.0,
++        last_active=25.0,
++        auth_user_id="basic:bob",
++    )
++
++    rendered_sids = []
++    orig_live_item = server._session_live_item
++    def tracking_live_item(sid, session, current_sid=""):
++        rendered_sids.append(sid)
++        return orig_live_item(sid, session, current_sid)
++
++    monkeypatch.setattr(server, "_session_live_item", tracking_live_item)
++
++    try:
++        token = bind_transport(_LoginSocket("alice"))
++        try:
++            resp = server.handle_request({
++                "id": "10",
++                "method": "session.active_list",
++                "params": {},
++            })
++        finally:
++            reset_transport(token)
++
++        assert "result" in resp, resp
++        assert rendered_sids == ["sid-alice"]
++        assert "sid-bob" not in rendered_sids
++    finally:
++        server._sessions.clear()
++        server._sessions.update(previous_sessions)
++
+ 
+ def test_session_activate_returns_inflight_stream_before_completion(monkeypatch):
+     """Switching into a still-running live session must hydrate partial output.

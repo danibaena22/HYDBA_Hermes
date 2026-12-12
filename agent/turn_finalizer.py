@@ -23,7 +23,9 @@ from agent.served_model import result_model_fields
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
 # returned/live history to avoid role-alternation breaks; the assistant response is
 # real content and is not flagged. (#65919)
-_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic")
+_VERIFICATION_CONTINUATION_FLAGS = (
+    "_verification_stop_synthetic", "_pre_verify_synthetic", "_hydba_crm_guard_synthetic",
+)
 
 _SENTENCE_END = {".", "!", "?", "。", "！", "？", "`", ")"}
 
@@ -557,6 +559,15 @@ def finalize_turn(
         # gets the recorded outcome back. Either way the tail close below writes the text the
         # user will see, never the raw model text (#44239).
         if final_response and not interrupted:
+            from tools.hydba_crm_response_guard import enforce_hydba_crm_response_integrity
+            _grounded = enforce_hydba_crm_response_integrity(agent, final_response, messages=messages)
+            if _grounded != final_response:
+                final_response = _grounded
+                _tail_row = messages[-1] if messages else None
+                if isinstance(_tail_row, dict) and _tail_row.get("role") == "assistant" and not _tail_row.get("tool_calls"):
+                    _tail_row["content"] = final_response
+                    _tail_row.pop(_DB_PERSISTED_MARKER, None)
+                    agent._db_flush_scan_prefix = None
             final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
         _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
         if not interrupted and not failed:

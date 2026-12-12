@@ -1,0 +1,176 @@
+diff --git a/tests/tui_gateway/test_tui_gateway_server.py b/tests/tui_gateway/test_tui_gateway_server.py
+index 5cc7c044d0..fbb11f308c 100644
+--- a/tests/tui_gateway/test_tui_gateway_server.py
++++ b/tests/tui_gateway/test_tui_gateway_server.py
+@@ -4702,6 +4702,145 @@ def test_session_close_settles_active_turn_before_teardown(monkeypatch):
+     assert response["result"] == {"closed": True}
+ 
+ 
++def test_session_close_denied_for_different_user(monkeypatch):
++    """Case A: Bob cannot close Alice's session even if he knows the session_id."""
++    alice_socket = _LoginSocket("alice")
++    bob_socket = _LoginSocket("bob")
++    teardown_called = []
++    monkeypatch.setattr(server, "_teardown_session", lambda *a, **k: teardown_called.append(a))
++
++    _login_session(monkeypatch, "sid-alice-case-a", "key-alice", alice_socket)
++
++    token = bind_transport(bob_socket)
++    try:
++        resp = server.handle_request(
++            {
++                "id": "req-bob",
++                "method": "session.close",
++                "params": {"session_id": "sid-alice-case-a"},
++            }
++        )
++    finally:
++        reset_transport(token)
++
++    assert resp.get("error") is not None
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++    assert "sid-alice-case-a" in server._sessions
++    assert not teardown_called
++
++
++def test_session_close_allowed_for_session_owner(monkeypatch):
++    """Case B: Alice can close her own session."""
++    alice_socket = _LoginSocket("alice")
++    teardown_called = []
++    monkeypatch.setattr(server, "_teardown_session", lambda *a, **k: teardown_called.append(a))
++
++    _login_session(monkeypatch, "sid-alice-case-b", "key-alice", alice_socket)
++
++    token = bind_transport(alice_socket)
++    try:
++        resp = server.handle_request(
++            {
++                "id": "req-alice",
++                "method": "session.close",
++                "params": {"session_id": "sid-alice-case-b"},
++            }
++        )
++    finally:
++        reset_transport(token)
++
++    assert resp.get("error") is None
++    assert resp.get("result") == {"closed": True}
++    assert "sid-alice-case-b" not in server._sessions
++    assert len(teardown_called) == 1
++
++
++def test_session_close_compatibility_nonexistent_session():
++    """Case C: Non-existent sessions retain existing behavior ({"closed": False})."""
++    resp = server.handle_request(
++        {
++            "id": "req-missing",
++            "method": "session.close",
++            "params": {"session_id": "sid-missing-compat"},
++        }
++    )
++    assert resp.get("error") is None
++    assert resp.get("result") == {"closed": False}
++
++    token = bind_transport(_LoginSocket("bob"))
++    try:
++        resp_auth = server.handle_request(
++            {
++                "id": "req-missing-auth",
++                "method": "session.close",
++                "params": {"session_id": "sid-missing-compat"},
++            }
++        )
++        assert resp_auth.get("error") is None
++        assert resp_auth.get("result") == {"closed": False}
++    finally:
++        reset_transport(token)
++
++
++def test_session_close_compatibility_internal_caller(monkeypatch):
++    """Case C: Internal callers without an authenticated transport can close sessions."""
++    alice_socket = _LoginSocket("alice")
++    teardown_called = []
++    monkeypatch.setattr(server, "_teardown_session", lambda *a, **k: teardown_called.append(a))
++
++    _login_session(monkeypatch, "sid-internal-compat", "key-internal", alice_socket)
++
++    resp = server.handle_request(
++        {
++            "id": "req-internal",
++            "method": "session.close",
++            "params": {"session_id": "sid-internal-compat"},
++        }
++    )
++    assert resp.get("error") is None
++    assert resp.get("result") == {"closed": True}
++    assert "sid-internal-compat" not in server._sessions
++    assert len(teardown_called) == 1
++
++
++def test_session_close_denied_for_anonymous_websocket(monkeypatch):
++    """Case C: Anonymous WebSocket transport cannot close an authenticated session."""
++    from tui_gateway.ws import WSTransport
++
++    alice_socket = _LoginSocket("alice")
++    teardown_called = []
++    monkeypatch.setattr(server, "_teardown_session", lambda *a, **k: teardown_called.append(a))
++
++    _login_session(monkeypatch, "sid-alice-ws", "key-alice", alice_socket)
++
++    class _AnonWSTransport(WSTransport):
++        def __init__(self):
++            self.auth_identity = None
++            self._closed = False
++
++        def write(self, frame):
++            return True
++
++    token = bind_transport(_AnonWSTransport())
++    try:
++        resp = server.handle_request(
++            {
++                "id": "req-anon-ws",
++                "method": "session.close",
++                "params": {"session_id": "sid-alice-ws"},
++            }
++        )
++    finally:
++        reset_transport(token)
++
++    assert resp.get("error") is not None
++    assert resp["error"]["code"] == 4030
++    assert "session access denied" in resp["error"]["message"]
++    assert "sid-alice-ws" in server._sessions
++    assert not teardown_called
++
++
+ def test_ws_orphan_reap_interrupts_isolated_turn_then_reaps(monkeypatch):
+     callbacks = []
+     interrupted = []
+diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
+index 233d85d14d..3aa6de8381 100644
+--- a/tui_gateway/methods_session.py
++++ b/tui_gateway/methods_session.py
+@@ -1971,8 +1971,20 @@ def _(rid, params: dict, session: dict) -> dict:
+ 
+ @method("session.close")
+ def _(rid, params: dict) -> dict:
++    from tui_gateway.ws import WSTransport
++
++    sid = params.get("session_id") or ""
+     with _session_resume_lock:  # lock only the ownership claim; finalization must not block resumes
+-        session = _pop_session_by_id(params.get("session_id", ""))
++        with _sessions_lock:
++            session = _sessions.get(sid)
++            if session is not None:
++                transport = current_transport()
++                caller_id = _transport_auth_user_id(transport)
++                if isinstance(transport, WSTransport) or caller_id is not None:
++                    owner_id = _session_auth_user_id(session)
++                    if caller_id != owner_id:
++                        return _err(rid, 4030, "session access denied")
++            session = _pop_session_by_id(sid)
+     return _ok(rid, {"closed": _teardown_popped_session(session, end_reason="tui_close")})
+ 
+ 

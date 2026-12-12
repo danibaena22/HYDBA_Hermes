@@ -1511,7 +1511,9 @@ def _run_conversation_turn(
     agent._auth_pool_refresh_counts = {}
     agent._last_turn_usage = None
     from tools.hydba_crm_diagnostics import reset_turn_diagnostics
+    from tools.hydba_crm_response_guard import reset_hydba_crm_turn_guard
     reset_turn_diagnostics(agent)
+    reset_hydba_crm_turn_guard(agent)
 
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,

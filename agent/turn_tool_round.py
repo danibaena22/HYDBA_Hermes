@@ -72,6 +72,8 @@ def run_tool_round(
     log_model_tool_calls(
         agent, tool_calls=assistant_message.tool_calls, api_call_count=api_call_count,
     )
+    from tools.hydba_crm_response_guard import mark_hydba_crm_search_invoked
+    mark_hydba_crm_search_invoked(agent, assistant_message.tool_calls)
 
     if agent.verbose_logging:
         for tc in assistant_message.tool_calls:
