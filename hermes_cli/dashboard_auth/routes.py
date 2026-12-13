@@ -41,9 +41,17 @@ from hermes_cli.dashboard_auth.cookies import (
     set_session_cookies)
 from hermes_cli.dashboard_auth.login_page import (
     render_login_html, render_native_provider_choice_html)
+from hermes_cli.dashboard_auth.hydba_one import (
+    HydbaOneConfigError,
+    HydbaOneForbiddenError,
+    HydbaOneInvalidTokenError,
+    get_hydba_one_verifier,
+    normalize_explicit_origin,
+)
 from hermes_cli.dashboard_auth.refresh_singleflight import refresh_session_coalesced
 from hermes_cli.dashboard_auth.request_utils import (
-    access_token_max_age, client_ip as _client_ip, is_safe_next_path)
+    access_token_max_age, client_ip as _client_ip, extract_bearer as _extract_bearer,
+    is_safe_next_path)
 
 _log = logging.getLogger(__name__)
 
@@ -517,3 +525,208 @@ async def auth_native_refresh(request: Request, body: _NativeRefreshBody):
     return JSONResponse(
         {"error": "session_expired",
          "detail": "Refresh token expired or invalid; start a new sign-in."}, status_code=401)
+
+
+# --- HYDBA ONE: external OIDC access-token -> single-use WS ticket ----------
+
+_HYDBA_ONE_RATE_LOCK = threading.Lock()
+_HYDBA_ONE_RATE_BUCKETS: Dict[str, Deque[float]] = defaultdict(deque)
+_HYDBA_ONE_RATE_WINDOW = 60.0
+_HYDBA_ONE_RATE_MAX = 30
+
+
+def _reset_hydba_one_rate_limit() -> None:
+    """Clear per-IP HYDBA ONE ticket rate-limit state (test helper)."""
+    with _HYDBA_ONE_RATE_LOCK:
+        _HYDBA_ONE_RATE_BUCKETS.clear()
+
+
+def _hydba_one_rate_limited(ip: str, *, max_requests: int | None = None) -> bool:
+    limit = _HYDBA_ONE_RATE_MAX if max_requests is None else max_requests
+    now = time.monotonic()
+    cutoff = now - _HYDBA_ONE_RATE_WINDOW
+    key = ip or "unknown"
+    with _HYDBA_ONE_RATE_LOCK:
+        bucket = _HYDBA_ONE_RATE_BUCKETS[key]
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            return True
+        bucket.append(now)
+        return False
+
+
+def _is_hydba_one_https(request: Request) -> bool:
+    if detect_https(request):
+        return True
+    fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return fwd_proto == "https"
+
+
+def _resolve_hydba_one_cors_origin(request: Request, verifier) -> tuple[bool, str]:
+    """Validate the ``Origin`` header against the explicit allowlist or same-origin.
+
+    Returns ``(allowed, cors_origin_header)``. When no ``Origin`` header is
+    present (e.g. native mobile HTTP client), returns ``(True, "")``.
+    Wildcard origins are never accepted or emitted.
+    """
+    raw_origin = (request.headers.get("origin") or "").strip()
+    if not raw_origin:
+        return True, ""
+    try:
+        normalized = normalize_explicit_origin(raw_origin)
+    except ValueError:
+        return False, ""
+    if not normalized:
+        return False, ""
+    if normalized in verifier.settings.allowed_origins:
+        return True, normalized
+    req_host = (request.headers.get("host") or "").strip().lower()
+    req_scheme = "https" if _is_hydba_one_https(request) else request.url.scheme.lower()
+    try:
+        same_origin = normalize_explicit_origin(f"{req_scheme}://{req_host}") if req_host else ""
+    except ValueError:
+        same_origin = ""
+    if same_origin and normalized == same_origin:
+        return True, normalized
+    return False, ""
+
+
+def _hydba_one_cors_headers(cors_origin: str, extra: Dict[str, str] | None = None) -> Dict[str, str]:
+    headers: Dict[str, str] = dict(_NO_STORE)
+    if extra:
+        headers.update(extra)
+    if cors_origin:
+        headers["Access-Control-Allow-Origin"] = cors_origin
+        headers["Vary"] = "Origin"
+        headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+        headers["Access-Control-Max-Age"] = "600"
+    return headers
+
+
+@router.options("/api/auth/hydba-one/ws-ticket", name="hydba_one_ws_ticket_options")
+@router.options("/auth/hydba-one/ws-ticket", include_in_schema=False)
+async def api_hydba_one_ws_ticket_options(request: Request):
+    """Explicit CORS preflight for HYDBA ONE ticket exchange (no wildcards)."""
+    try:
+        verifier = get_hydba_one_verifier()
+    except HydbaOneConfigError:
+        return JSONResponse(
+            {"error": "hydba_one_misconfigured", "detail": "HYDBA ONE authentication is misconfigured."},
+            status_code=503,
+            headers=_NO_STORE,
+        )
+    if verifier is None:
+        return JSONResponse(
+            {"error": "hydba_one_not_configured", "detail": "HYDBA ONE authentication is not enabled."},
+            status_code=404,
+            headers=_NO_STORE,
+        )
+    if verifier.settings.require_https and not _is_hydba_one_https(request):
+        return JSONResponse(
+            {"error": "https_required", "detail": "HTTPS is required."},
+            status_code=400,
+            headers=_NO_STORE,
+        )
+    raw_origin = (request.headers.get("origin") or "").strip()
+    allowed, cors_origin = _resolve_hydba_one_cors_origin(request, verifier)
+    if not raw_origin or not allowed or not cors_origin:
+        return JSONResponse(
+            {"error": "origin_not_allowed", "detail": "Origin is not allowed."},
+            status_code=403,
+            headers=_NO_STORE,
+        )
+    from fastapi.responses import Response
+    return Response(status_code=204, headers=_hydba_one_cors_headers(cors_origin))
+
+
+@router.post("/api/auth/hydba-one/ws-ticket", name="hydba_one_ws_ticket")
+@router.post("/auth/hydba-one/ws-ticket", include_in_schema=False)
+async def api_hydba_one_ws_ticket(request: Request):
+    """Validate an Authentik access token for HYDBA ONE and mint a single-use WS ticket."""
+    ip = _client_ip(request)
+    if _hydba_one_rate_limited(ip):
+        _audit(request, AuditEvent.TOKEN_AUTH_FAILURE, provider="hydba-one", reason="rate_limited")
+        return JSONResponse(
+            {"error": "rate_limited", "detail": "Too many ticket requests. Try again shortly."},
+            status_code=429,
+            headers={**_NO_STORE, "Retry-After": "60"},
+        )
+    try:
+        verifier = get_hydba_one_verifier()
+    except HydbaOneConfigError as exc:
+        _log.error("hydba-one: configuration error: %s", exc)
+        return JSONResponse(
+            {"error": "hydba_one_misconfigured", "detail": "HYDBA ONE authentication is misconfigured."},
+            status_code=503,
+            headers=_NO_STORE,
+        )
+    if verifier is None:
+        return JSONResponse(
+            {"error": "hydba_one_not_configured", "detail": "HYDBA ONE authentication is not enabled."},
+            status_code=404,
+            headers=_NO_STORE,
+        )
+    if verifier.settings.require_https and not _is_hydba_one_https(request):
+        _audit(request, AuditEvent.TOKEN_AUTH_FAILURE, provider="hydba-one", reason="https_required")
+        return JSONResponse(
+            {"error": "https_required", "detail": "HTTPS is required."},
+            status_code=400,
+            headers=_NO_STORE,
+        )
+
+    allowed_origin, cors_origin = _resolve_hydba_one_cors_origin(request, verifier)
+    if not allowed_origin:
+        _audit(request, AuditEvent.TOKEN_AUTH_FAILURE, provider="hydba-one", reason="origin_not_allowed")
+        return JSONResponse(
+            {"error": "origin_not_allowed", "detail": "Origin is not allowed."},
+            status_code=403,
+            headers=_NO_STORE,
+        )
+
+    bearer = _extract_bearer(request)
+    if not bearer:
+        _audit(request, AuditEvent.TOKEN_AUTH_FAILURE, provider="hydba-one", reason="missing_bearer_token")
+        return JSONResponse(
+            {"error": "missing_bearer_token", "detail": "Authorization: Bearer <token> header is required."},
+            status_code=401,
+            headers=_hydba_one_cors_headers(cors_origin, {"WWW-Authenticate": "Bearer"}),
+        )
+
+    try:
+        identity = await run_in_threadpool(verifier.verify_access_token, bearer)
+    except HydbaOneInvalidTokenError as exc:
+        _audit(request, AuditEvent.TOKEN_AUTH_FAILURE, provider="hydba-one", reason=str(exc))
+        return JSONResponse(
+            {"error": "invalid_token", "detail": "Invalid or expired access token."},
+            status_code=401,
+            headers=_hydba_one_cors_headers(
+                cors_origin,
+                {"WWW-Authenticate": 'Bearer error="invalid_token"'},
+            ),
+        )
+    except HydbaOneForbiddenError as exc:
+        _audit(request, AuditEvent.TOKEN_AUTH_FAILURE, provider="hydba-one", reason=str(exc))
+        return JSONResponse(
+            {"error": "insufficient_permissions", "detail": "User is not authorized for HYDBA ONE."},
+            status_code=403,
+            headers=_hydba_one_cors_headers(cors_origin),
+        )
+    except ProviderError as exc:
+        _audit(request, AuditEvent.TOKEN_AUTH_FAILURE, provider="hydba-one", reason="provider_unreachable")
+        _log.warning("hydba-one: provider unreachable during token verification: %s", exc)
+        return JSONResponse(
+            {"error": "auth_provider_unavailable", "detail": "Authentication provider temporarily unavailable."},
+            status_code=503,
+            headers=_hydba_one_cors_headers(cors_origin),
+        )
+
+    from hermes_cli.dashboard_auth.ws_tickets import TTL_SECONDS, mint_ticket
+    ticket = mint_ticket(user_id=identity.user_id, provider=identity.provider)
+    _audit(request, AuditEvent.WS_TICKET_MINTED, provider=identity.provider, user_id=identity.user_id)
+    return JSONResponse(
+        {"ticket": ticket, "expires_in": TTL_SECONDS, "ttl_seconds": TTL_SECONDS},
+        status_code=200,
+        headers=_hydba_one_cors_headers(cors_origin),
+    )

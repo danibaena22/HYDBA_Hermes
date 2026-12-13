@@ -133,10 +133,52 @@ def _denied_source(row: dict) -> bool:
     return (row.get("source") or "").strip().lower() in _LISTING_DENY_SOURCES
 
 
+def _caller_auth_scope() -> tuple[str | None, bool]:
+    """Return ``(caller_id, is_external)`` for the active transport."""
+    transport = current_transport()
+    caller_id = _transport_auth_user_id(transport)
+    is_external = bool(caller_id) or _is_external_ws_transport(transport)
+    return caller_id, is_external
+
+
+def _row_owned_by_caller(row: dict | None, caller_id: str | None, is_external: bool) -> bool:
+    if not row:
+        return False
+    if not is_external:
+        return True
+    owner_id = (row.get("user_id") or "").strip() or None
+    return bool(caller_id and owner_id and owner_id == caller_id)
+
+
+def _external_caller_owns_parent(params: dict, parent_session_id: str, profile_home, caller_id: str | None) -> bool:
+    """Verify an external caller owns ``parent_session_id`` before branching/linking from it."""
+    if not caller_id or not parent_session_id:
+        return False
+    with _sessions_lock:
+        live_parent = _sessions.get(parent_session_id)
+        if live_parent is None:
+            found = _find_live_session_by_key(parent_session_id, profile_home)
+            if found is not None:
+                live_parent = found[1]
+    if isinstance(live_parent, dict) and not live_parent.get("_finalized"):
+        return _session_auth_user_id(live_parent) == caller_id
+    with contextlib.suppress(Exception), _profile_db(params) as db:
+        if db is not None and hasattr(db, "get_session"):
+            row = db.get_session(parent_session_id)
+            return _row_owned_by_caller(row, caller_id, True)
+    return False
+
+
 def _listing_rows(db, limit: int, **kwargs) -> list:
-    """Human-facing ``list_sessions_rich`` rows (most recent first), deny-list applied."""
+    """Human-facing ``list_sessions_rich`` rows (most recent first), deny-list and caller-ownership applied."""
+    caller_id, is_external = _caller_auth_scope()
+    if is_external and not caller_id:
+        return []
     rows = db.list_sessions_rich(source=None, limit=limit, order_by_last_active=True, compact_rows=True, **kwargs)
-    return [row for row in rows if not _denied_source(row)]
+    return [
+        row for row in rows
+        if not _denied_source(row) and _row_owned_by_caller(row, caller_id, is_external)
+    ]
 
 
 def _snapshot_sessions(rid):
@@ -325,6 +367,9 @@ def _create_overrides(params: dict) -> tuple:
 
 @method("session.create")
 def _(rid, params: dict) -> dict:
+    caller_id, is_external = _caller_auth_scope()
+    if is_external and not caller_id:
+        return _err(rid, 4030, "session access denied")
     # ``profile`` (app-global remote mode): stored so the build and every turn re-bind HERMES_HOME.
     profile_home = _profile_home(profile := (params.get("profile") or "").strip() or None)
     # Reject an incoherent model×provider pair BEFORE any state exists: minting it only defers the
@@ -336,6 +381,10 @@ def _(rid, params: dict) -> dict:
     history = _coerce_seed_history(params.get("messages"))
     # Branch: links back so list_sessions_rich keeps it visible and the sidebar nests it.
     parent_session_id = _str_param(params, "parent_session_id") or None
+    if is_external and parent_session_id and not _external_caller_owns_parent(
+        params, parent_session_id, profile_home, caller_id
+    ):
+        return _err(rid, 4030, "session access denied")
     # Only an explicitly chosen existing workspace persists as cwd; the launch-dir fallback is "No workspace".
     explicit_cwd = False
     raw_cwd = _str_param(params, "cwd")  # unguarded, as on BASE: only the path check is best-effort
@@ -389,6 +438,8 @@ def _(rid, params: dict) -> dict:
     # Return immediately so Ink can paint; the AIAgent builds right after the flush.
     _schedule_agent_build(sid)
     _schedule_session_cap_enforcement()  # trim detached idle sessions over the cap
+    from tools.hydba_crm_diagnostics import log_session_lifecycle
+    log_session_lifecycle(caller_id, action="create", mode="deferred")
     cwd = _sessions[sid]["cwd"]
     override = session_model_override or {}
     messages = _history_to_messages(history)  # hidden seed rows are not on the wire; count what is (as resume does)
@@ -424,7 +475,12 @@ def _session_list_by_title(rid, db, title_lookup: str) -> dict:
     """EXACT-title lookup (title as identity), window-free on purpose (a busy profile's windowed listing can
     push the row out). Hidden rows resolve (canonical chats are born hidden); archived / deny-listed do not;
     lineages resolve to the live tip (``resolved_id``)."""
+    caller_id, is_external = _caller_auth_scope()
+    if is_external and not caller_id:
+        return _ok(rid, {"sessions": []})
     row = db.get_session_by_title(title_lookup)
+    if not _row_owned_by_caller(row, caller_id, is_external):
+        return _ok(rid, {"sessions": []})
     if row and row.get("archived"):
         from tools.bot_mode_probe import BOT_CHAT_TITLE
         # A Bot Chat archived by the ws-orphan reaper / agent_close is an accident (the desktop would mint
@@ -437,13 +493,15 @@ def _session_list_by_title(rid, db, title_lookup: str) -> dict:
             # still hide. Re-fetch by ID: title has no DB-level UNIQUE, so a title re-query could grab a
             # different (still-archived) duplicate row.
             row = db.get_session(row["id"])
-    if not row or row.get("archived") or _denied_source(row):
+    if not row or row.get("archived") or _denied_source(row) or not _row_owned_by_caller(row, caller_id, is_external):
         return _ok(rid, {"sessions": []})
     tip = row["id"]
     with contextlib.suppress(Exception):
         # Real compression continuation only: the resolver's unmarked-child fallback could redirect Bot Chat.
         tip = db.get_compression_tip(row["id"]) or row["id"]
     tip_row = (db.get_session(tip) or row) if tip != row["id"] else row
+    if not _row_owned_by_caller(tip_row, caller_id, is_external):
+        return _ok(rid, {"sessions": []})
     return _ok(rid, {"sessions": [_session_row_summary(row, tip_row=tip_row, resolved_id=tip)]})
 
 
@@ -509,6 +567,8 @@ class _Resume:
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
         self.db, self.owns_db, self.found, self.profile_resume_cwd = None, False, None, ""
+        self.caller_id, self.is_external = _caller_auth_scope()
+        self.access_denied = False
         self.cols = _int_param(params, "cols", 80)
         # ``profile`` (app-global remote mode): resume from another local profile's state.db.
         self.profile = (params.get("profile") or "").strip() or None
@@ -597,6 +657,8 @@ def _resume_live_unpersisted(ctx: _Resume, live_sid: str, live: dict) -> dict:
     with _session_resume_lock:
         if (refusal := _reattach_refusal(ctx.rid, live_sid, live)) is not None:
             return refusal
+        if ctx.is_external and (not ctx.caller_id or _session_auth_user_id(live) != ctx.caller_id):
+            return _err(ctx.rid, 4030, "session access denied")
         live["last_active"] = time.time()
         if (transport := current_transport()) is not None:
             with live.setdefault("history_lock", threading.Lock()):
@@ -630,6 +692,9 @@ def _resume_adopt_stranded(ctx: _Resume) -> None:
         donor_row = default_db.get_session(ctx.target) if default_db is not None else None
         if not donor_row or donor_row.get("archived"):
             return
+        if ctx.is_external and not _row_owned_by_caller(donor_row, ctx.caller_id, True):
+            ctx.access_denied = True
+            return
         adoption = ctx.db.adopt_session_lineage_from(default_db, donor_row["id"])
         if adoption.get("adopted"):
             logger.info("adopted stranded session %s (lineage of %s segment(s)) from default store into profile %s",
@@ -647,21 +712,33 @@ def _resume_locate(ctx: _Resume) -> dict | None:
     """Resolve ``ctx.target`` to a stored row (``ctx.found``); a dict is an early response."""
     ctx.found = ctx.db.get_session(ctx.target)
     if ctx.found:
+        if not _row_owned_by_caller(ctx.found, ctx.caller_id, ctx.is_external):
+            return _err(ctx.rid, 4030, "session access denied")
         return None
     ctx.found = ctx.db.get_session_by_title(ctx.target)
     if ctx.found:
+        if not _row_owned_by_caller(ctx.found, ctx.caller_id, ctx.is_external):
+            return _err(ctx.rid, 4030, "session access denied")
         ctx.target = ctx.found["id"]
         return None
     if ctx.lazy and _child_run_active(ctx.target):
+        if ctx.is_external:
+            live_match = _find_live_session_by_key(ctx.target, ctx.profile_home)
+            if live_match is None or _session_auth_user_id(live_match[1]) != ctx.caller_id:
+                return _err(ctx.rid, 4030, "session access denied")
         # Fresh subagent watch window: `subagent.start` relays BEFORE the child's first DB flush. Proceed lazily
         # with empty history — the live mirror streams the turn and the row exists by upgrade time.
         ctx.found = {}
         return None
     live_sid = _find_live_unpersisted(ctx.target, ctx.profile_home)
     if (live := _sessions.get(live_sid) if live_sid else None) is not None:
+        if ctx.is_external and (not ctx.caller_id or _session_auth_user_id(live) != ctx.caller_id):
+            return _err(ctx.rid, 4030, "session access denied")
         return _resume_live_unpersisted(ctx, live_sid, live)
     if ctx.owns_db:
         _resume_adopt_stranded(ctx)
+        if ctx.access_denied:
+            return _err(ctx.rid, 4030, "session access denied")
     return None if ctx.found else _err(ctx.rid, 4007, "session not found")
 
 
@@ -713,6 +790,8 @@ def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
     """Reuse with _session_resume_lock already held (including the eager double-check)."""
     if (refusal := _reattach_refusal(ctx.rid, sid, session)) is not None:
         return refusal
+    if ctx.is_external and (not ctx.caller_id or _session_auth_user_id(session) != ctx.caller_id):
+        return _err(ctx.rid, 4030, "session access denied")
     _cancel_ws_orphan_reap(sid)  # unconditionally: the fast path must never race the reap Timer
     payload = _live_session_payload(sid, session, cols=ctx.cols, touch=True, omit_messages=ctx.omit_messages,
                                     transport=current_transport() or _stdio_transport)
@@ -723,6 +802,10 @@ def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
     # A lazy watch session never owns a run loop — overlay the child-run registry.
     if session.get("agent") is None and _child_run_active(ctx.target):
         payload.update(running=True, status="streaming")
+    from tools.hydba_crm_diagnostics import log_session_lifecycle
+    log_session_lifecycle(
+        _session_auth_user_id(session), action="resume", mode="reuse_live", agent=session.get("agent"),
+    )
     return _ok(ctx.rid, payload)
 
 
@@ -742,6 +825,13 @@ def _resume_response(
                "started_at": record["created_at"] if started_at is None else started_at, "status": status}
     if auto_continue is not None:
         payload["auto_continue"] = auto_continue
+    from tools.hydba_crm_diagnostics import log_session_lifecycle
+    _resume_mode = (
+        "lazy" if ctx.lazy else "eager" if ctx.eager_build else "deferred" if ctx.defer_history else "cold"
+    )
+    log_session_lifecycle(
+        _session_auth_user_id(record), action="resume", mode=_resume_mode, agent=record.get("agent"),
+    )
     return _ok(ctx.rid, _attach_todo_state(payload, record))
 
 
@@ -879,6 +969,8 @@ def _(rid, params: dict) -> dict:
     if not (target := params.get("session_id", "")):
         return _err(rid, 4006, "session_id required")
     ctx = _Resume(rid, params, target)
+    if ctx.is_external and not ctx.caller_id:
+        return _err(rid, 4030, "session access denied")
     # Profile scope: a DEDICATED handle we own until the agent takes it; else the shared launch db.
     ctx.db, ctx.owns_db = _profile_session_db(ctx.profile_home)
     try:
@@ -887,6 +979,8 @@ def _(rid, params: dict) -> dict:
         if (resp := _resume_locate(ctx)) is not None:
             return resp
         _resume_follow_tip(ctx)
+        if ctx.is_external and ctx.found and not _row_owned_by_caller(ctx.found, ctx.caller_id, True):
+            return _err(rid, 4030, "session access denied")
         if (resp := _resume_guard(ctx)) is not None:
             return resp
         ctx.profile_resume_cwd = _str_param(ctx.found, "cwd") or _profile_configured_cwd(ctx.profile_home)
@@ -929,6 +1023,8 @@ def _(rid, params: dict) -> dict:
     """Re-home a STORED session's workspace (by ``session_key``; no live agent required). git branch/root are
     REPLACED (a stale ``git_repo_root`` kept the session under the project it left); a live agent follows even
     mid-turn (refusing made the UI claim success while state.db kept the old cwd)."""
+    from tui_gateway.ws import WSTransport
+
     if not (target := _str_param(params, "session_key")):
         return _err(rid, 4007, "session_key required")
     if not (raw := _str_param(params, "cwd")):
@@ -937,43 +1033,102 @@ def _(rid, params: dict) -> dict:
     resolved = os.path.abspath(os.path.expanduser(translate_cwd_for_wsl_backend(raw)))
     if not os.path.isdir(resolved):
         return _err(rid, 4017, f"working directory does not exist: {raw}")
-    # Snapshot under the lock — concurrent RPCs mutate _sessions.
-    with _sessions_lock:
-        live_sid, live = next(
-            ((sid, sess) for sid, sess in list(_sessions.items()) if sess.get("session_key") == target), ("", None))
-    branch, root = git_probe.branch(resolved), git_probe.common_repo_root(resolved)
+
+    transport = current_transport()
+    caller_id = _transport_auth_user_id(transport)
+    is_external = isinstance(transport, WSTransport) or caller_id is not None
+    if is_external and not caller_id:
+        return _err(rid, 4030, "session access denied")
+
+    profile_home = _profile_home((params.get("profile") or "").strip() or None)
+
     with _profile_db(params, writer=True) as db:
         if db is None:
             return _db_unavailable_error(rid, code=5007)
-        # A draft has no row yet; the live re-home still applies (row inherits cwd on write).
-        if not db.get_session(target):
-            if live is None:
-                return _err(rid, 4007, "session not found")
-        else:
+
+        key = db.resolve_session_id(target) if hasattr(db, "resolve_session_id") else target
+        if not key:
+            key = target
+
+        with _sessions_lock:
+            found = _find_live_session_by_key(key, profile_home)
+            if found is None and key != target:
+                found = _find_live_session_by_key(target, profile_home)
+            live_sid, live = found if found is not None else ("", None)
+
+        record = db.get_session(key) if hasattr(db, "get_session") else None
+        if record is None and live is None:
+            return _err(rid, 4007, "session not found")
+
+        if is_external:
+            if record is not None:
+                owner_id = (record.get("user_id") or "").strip() or None
+                if not owner_id or owner_id != caller_id:
+                    return _err(rid, 4030, "session access denied")
+            if live is not None:
+                live_owner = _session_auth_user_id(live)
+                if not live_owner or live_owner != caller_id:
+                    return _err(rid, 4030, "session access denied")
+
+        branch, root = git_probe.branch(resolved), git_probe.common_repo_root(resolved)
+        if record is not None:
             try:
-                db.update_session_cwd(target, resolved, branch, root, replace_git_meta=True)
+                db.update_session_cwd(key, resolved, branch, root, replace_git_meta=True)
             except Exception as e:
                 return _err(rid, 5007, f"move failed: {e}")
+
     if live is not None:
-        try:
-            _set_session_cwd(live, resolved)
-        except ValueError as e:
-            return _err(rid, 4017, str(e))
-        _emit("session.info", live_sid, _cwd_info(live, resolved, branch=branch))
+        with _sessions_lock:
+            current_live = _sessions.get(live_sid)
+            live_still_valid = (
+                current_live is live
+                and not current_live.get("_finalized")
+            )
+            if live_still_valid and is_external:
+                if _session_auth_user_id(current_live) != caller_id:
+                    return _err(rid, 4030, "session access denied")
+
+        if live_still_valid:
+            try:
+                _set_session_cwd(live, resolved)
+            except ValueError as e:
+                return _err(rid, 4017, str(e))
+            _emit("session.info", live_sid, _cwd_info(live, resolved, branch=branch))
+
     return _ok(rid, {"cwd": resolved, "branch": branch, "git_repo_root": root})
 
 
 @method("session.active_list")
 def _(rid, params: dict) -> dict:
     """Live TUI sessions in this process (not a DB browser)."""
+    from tui_gateway.ws import WSTransport
+
+    transport = current_transport()
+    caller_id = _transport_auth_user_id(transport)
+    is_external = isinstance(transport, WSTransport) or caller_id is not None
+    if is_external and not caller_id:
+        return _err(rid, 4030, "session access denied")
+
     snapshot, err = _snapshot_sessions(rid)
     if err:
         return err
+
     current = str(params.get("current_session_id") or "")
+
+    filtered = []
+    for sid, session in snapshot:
+        if session.get("_finalized"):
+            continue
+        if is_external:
+            owner_id = _session_auth_user_id(session)
+            if not owner_id or owner_id != caller_id:
+                continue
+        filtered.append((sid, session))
+
     # ``_finalized`` sessions linger until the reaper pops them (they inflated the footer). Do NOT filter on
     # the WS-detached sentinel: detached is attachable until grace-reap, and ``hermes --tui`` rides stdio.
     # Keep insertion order (focused must not jump).
-    rows = [_session_live_item(sid, session, current) for sid, session in snapshot if not session.get("_finalized")]
+    rows = [_session_live_item(sid, session, current) for sid, session in filtered]
     return _ok(rid, {"sessions": rows})
 
 
@@ -995,6 +1150,9 @@ def _(rid, params: dict, session: dict) -> dict:
 @method("session.delete")
 def _(rid, params: dict) -> dict:
     """Delete a stored session + transcripts; refused while live here (FK trips on the agent's next flush)."""
+    import inspect
+    from tui_gateway.ws import WSTransport
+
     if not (target := params.get("session_id", "")):
         return _err(rid, 4006, "session_id required")
     snapshot, err = _snapshot_sessions(rid)
@@ -1002,13 +1160,54 @@ def _(rid, params: dict) -> dict:
         return err
     if any(s.get("session_key") == target for _sid, s in snapshot):
         return _err(rid, 4023, "cannot delete an active session")
+
+    transport = current_transport()
+    caller_id = _transport_auth_user_id(transport)
+    is_external = isinstance(transport, WSTransport) or caller_id is not None
+    if is_external and not caller_id:
+        return _err(rid, 4030, "session access denied")
+
     profile_home = _profile_home((params.get("profile") or "").strip() or None)
     with _profile_db(params, writer=True) as db:
         if db is None:
             return _db_unavailable_error(rid, code=5036)
         try:
+            key = db.resolve_session_id(target) if hasattr(db, "resolve_session_id") else target
+            if not key:
+                return _err(rid, 4007, "session not found")
+            if any(s.get("session_key") == key for _sid, s in snapshot):
+                return _err(rid, 4023, "cannot delete an active session")
+
+            record = db.get_session(key) if hasattr(db, "get_session") else None
+            if is_external:
+                if record is None:
+                    return _err(rid, 4007, "session not found")
+                owner_id = (record.get("user_id") or "").strip() or None
+                if not owner_id or owner_id != caller_id:
+                    return _err(rid, 4030, "session access denied")
+                targets = [key]
+                if hasattr(db, "get_session_delete_targets"):
+                    targets = db.get_session_delete_targets(key)
+                    for tid in targets:
+                        if tid != key:
+                            c_rec = db.get_session(tid) if hasattr(db, "get_session") else None
+                            c_owner = (c_rec.get("user_id") or "").strip() or None if c_rec else None
+                            if not c_owner or c_owner != caller_id:
+                                return _err(rid, 4030, "session access denied")
+            else:
+                if hasattr(db, "get_session") and record is None:
+                    return _err(rid, 4007, "session not found")
+                targets = db.get_session_delete_targets(key) if hasattr(db, "get_session_delete_targets") else [key]
+
             home = Path(profile_home) if profile_home is not None else get_hermes_home()
-            deleted = db.delete_session(target, sessions_dir=home / "sessions")
+            del_kwargs = {}
+            sig = inspect.signature(db.delete_session)
+            if "expected_delete_ids" in sig.parameters:
+                del_kwargs["expected_delete_ids"] = targets
+            if "expected_user_id" in sig.parameters and is_external:
+                del_kwargs["expected_user_id"] = caller_id
+
+            deleted = db.delete_session(key, sessions_dir=home / "sessions", **del_kwargs)
         except Exception as e:
             return _err(rid, 5036, f"delete failed: {e}")
     return _ok(rid, {"deleted": target}) if deleted else _err(rid, 4007, "session not found")
@@ -1069,11 +1268,25 @@ def _(rid, params: dict, session: dict, db) -> dict:
 def _(rid, params: dict) -> dict:
     """Set/clear ``hidden`` (leaves the default list, stays resumable by its owner) on a session + lineage:
     LIVE runtime id first (unpersisted drafts via ``pending_hidden``), then a stored id/key in the profile db."""
+    from tui_gateway.ws import WSTransport
+
+    transport = current_transport()
+    caller_id = _transport_auth_user_id(transport)
+    is_external = isinstance(transport, WSTransport) or caller_id is not None
+    if is_external and not caller_id:
+        return _err(rid, 4030, "session access denied")
+
     hidden = is_truthy_value(params.get("hidden", True))
     # Quiet live lookup: a stored id that is not in memory is this method's expected second tier, not a
     # rejection — _sess_nowait would log "session-scoped RPC rejected … not in memory" for a request that is
     # then fulfilled from the profile db, burying the real stale-runtime-id signal under sweep noise.
     session = _sessions.get(str(params.get("session_id") or ""))
+
+    if session is not None and is_external:
+        owner_id = _session_auth_user_id(session)
+        if not owner_id or caller_id != owner_id:
+            return _err(rid, 4030, "session access denied")
+
     with (_profile_db(params, writer=True) if session is None else _session_db(session)) as db:
         if db is None:
             return _db_unavailable_error(rid, code=5007)
@@ -1087,6 +1300,13 @@ def _(rid, params: dict) -> dict:
                 target = _str_param(params, "session_id")
                 if not (key := db.resolve_session_id(target) if hasattr(db, "resolve_session_id") else target):
                     return _err(rid, 4001, "session not found")
+                record = db.get_session(key) if hasattr(db, "get_session") else None
+                if record is None:
+                    return _err(rid, 4001, "session not found")
+                if is_external:
+                    owner_id = (record.get("user_id") or "").strip() or None
+                    if not owner_id or caller_id != owner_id:
+                        return _err(rid, 4030, "session access denied")
                 db.set_session_hidden(key, hidden)
             return _ok(rid, {"hidden": hidden, "session_key": key})
         except Exception as e:
@@ -1971,8 +2191,20 @@ def _(rid, params: dict, session: dict) -> dict:
 
 @method("session.close")
 def _(rid, params: dict) -> dict:
+    from tui_gateway.ws import WSTransport
+
+    sid = params.get("session_id") or ""
     with _session_resume_lock:  # lock only the ownership claim; finalization must not block resumes
-        session = _pop_session_by_id(params.get("session_id", ""))
+        with _sessions_lock:
+            session = _sessions.get(sid)
+            if session is not None:
+                transport = current_transport()
+                caller_id = _transport_auth_user_id(transport)
+                if isinstance(transport, WSTransport) or caller_id is not None:
+                    owner_id = _session_auth_user_id(session)
+                    if caller_id != owner_id:
+                        return _err(rid, 4030, "session access denied")
+            session = _pop_session_by_id(sid)
     return _ok(rid, {"closed": _teardown_popped_session(session, end_reason="tui_close")})
 
 
@@ -2268,11 +2500,40 @@ def _(rid, params: dict, session: dict) -> dict:
 @method("session.events.since")
 def _(rid, params: dict) -> dict:
     """Replay events after ``last_seen`` (WS reconnect); ``truncated`` past the ring window → client refetches."""
-    sid = str(params.get("session_id") or "")
+    from tui_gateway.ws import WSTransport
+
+    transport = current_transport()
+    caller_id = _transport_auth_user_id(transport)
+    is_external = isinstance(transport, WSTransport) or caller_id is not None
+    if is_external and not caller_id:
+        return _err(rid, 4030, "session access denied")
+
     try:
         last_seen = int(params.get("last_seen", 0))
     except (TypeError, ValueError):
         return _err(rid, -32602, "invalid params: last_seen must be an integer")
+
+    sid = str(params.get("session_id") or "")
+
+    if is_external:
+        if not sid:
+            return _err(rid, 4030, "session access denied")
+        with _sessions_lock:
+            session = _sessions.get(sid)
+            if session is None or session.get("_finalized"):
+                return _err(rid, 4030, "session access denied")
+            if profile_param := (params.get("profile") or "").strip():
+                try:
+                    profile_home = _profile_home(profile_param)
+                except Exception:
+                    return _err(rid, 4030, "session access denied")
+                if not _live_profile_matches(session, profile_home):
+                    return _err(rid, 4030, "session access denied")
+            owner_id = _session_auth_user_id(session)
+            owner_id = (owner_id or "").strip() or None
+            if not owner_id or owner_id != caller_id:
+                return _err(rid, 4030, "session access denied")
+
     from tui_gateway import event_replay as er
     frames = er.events_since(sid, last_seen)
     # ``epoch``: in-process seq — clients reset watermarks when this differs from gateway.ready's.
@@ -2285,6 +2546,14 @@ def _(rid, params: dict) -> dict:
 @method("session.events.stats")
 def _(rid, params: dict) -> dict:
     """Replay-buffer telemetry (ops/debug)."""
+    from tui_gateway.ws import WSTransport
+
+    transport = current_transport()
+    caller_id = _transport_auth_user_id(transport)
+    is_external = isinstance(transport, WSTransport) or caller_id is not None
+    if is_external:
+        return _err(rid, 4030, "session access denied")
+
     from tui_gateway import event_replay
     return _ok(rid, event_replay.replay_stats())
 

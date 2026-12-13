@@ -1510,15 +1510,29 @@ def _run_conversation_turn(
     agent._ephemeral_reasoning_off = False
     agent._auth_pool_refresh_counts = {}
     agent._last_turn_usage = None
+    from tools.hydba_crm_diagnostics import reset_turn_diagnostics
+    from tools.hydba_crm_response_guard import (
+        confirmed_hydba_customer_reply,
+        reset_hydba_crm_turn_guard,
+    )
+    reset_turn_diagnostics(agent)
+    reset_hydba_crm_turn_guard(agent)
 
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,
         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),
         **{f.name: getattr(_ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
     )
+    confirmed_reply = (
+        None if agent._interrupt_requested else confirmed_hydba_customer_reply(agent, s.messages)
+    )
+    if confirmed_reply is not None:
+        s.final_response = confirmed_reply
+        s._turn_exit_reason = "text_response(hydba_customer_confirmation)"
+
     # Opt-in runtime: api_mode == codex_app_server hands the whole turn to the codex
     # app-server subprocess (see agent/transports/codex_app_server_session.py).
-    if agent.api_mode == "codex_app_server":
+    if confirmed_reply is None and agent.api_mode == "codex_app_server":
         codex_result = agent._run_codex_app_server_turn(
             user_message=s.user_message, original_user_message=s.original_user_message,
             messages=s.messages, effective_task_id=s.effective_task_id,
@@ -1532,7 +1546,10 @@ def _run_conversation_turn(
         s.api_call_count = int(codex_result.get("api_calls") or 0)
         s.active_system_prompt = _sync_failover_system_message(agent, None, s.active_system_prompt)
 
-    while (s.api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+    while confirmed_reply is None and (
+        (s.api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0)
+        or agent._budget_grace_call
+    ):
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
         _run_phase(prepare_iteration, agent, s)

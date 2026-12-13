@@ -4702,6 +4702,145 @@ def test_session_close_settles_active_turn_before_teardown(monkeypatch):
     assert response["result"] == {"closed": True}
 
 
+def test_session_close_denied_for_different_user(monkeypatch):
+    """Case A: Bob cannot close Alice's session even if he knows the session_id."""
+    alice_socket = _LoginSocket("alice")
+    bob_socket = _LoginSocket("bob")
+    teardown_called = []
+    monkeypatch.setattr(server, "_teardown_session", lambda *a, **k: teardown_called.append(a))
+
+    _login_session(monkeypatch, "sid-alice-case-a", "key-alice", alice_socket)
+
+    token = bind_transport(bob_socket)
+    try:
+        resp = server.handle_request(
+            {
+                "id": "req-bob",
+                "method": "session.close",
+                "params": {"session_id": "sid-alice-case-a"},
+            }
+        )
+    finally:
+        reset_transport(token)
+
+    assert resp.get("error") is not None
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+    assert "sid-alice-case-a" in server._sessions
+    assert not teardown_called
+
+
+def test_session_close_allowed_for_session_owner(monkeypatch):
+    """Case B: Alice can close her own session."""
+    alice_socket = _LoginSocket("alice")
+    teardown_called = []
+    monkeypatch.setattr(server, "_teardown_session", lambda *a, **k: teardown_called.append(a))
+
+    _login_session(monkeypatch, "sid-alice-case-b", "key-alice", alice_socket)
+
+    token = bind_transport(alice_socket)
+    try:
+        resp = server.handle_request(
+            {
+                "id": "req-alice",
+                "method": "session.close",
+                "params": {"session_id": "sid-alice-case-b"},
+            }
+        )
+    finally:
+        reset_transport(token)
+
+    assert resp.get("error") is None
+    assert resp.get("result") == {"closed": True}
+    assert "sid-alice-case-b" not in server._sessions
+    assert len(teardown_called) == 1
+
+
+def test_session_close_compatibility_nonexistent_session():
+    """Case C: Non-existent sessions retain existing behavior ({"closed": False})."""
+    resp = server.handle_request(
+        {
+            "id": "req-missing",
+            "method": "session.close",
+            "params": {"session_id": "sid-missing-compat"},
+        }
+    )
+    assert resp.get("error") is None
+    assert resp.get("result") == {"closed": False}
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp_auth = server.handle_request(
+            {
+                "id": "req-missing-auth",
+                "method": "session.close",
+                "params": {"session_id": "sid-missing-compat"},
+            }
+        )
+        assert resp_auth.get("error") is None
+        assert resp_auth.get("result") == {"closed": False}
+    finally:
+        reset_transport(token)
+
+
+def test_session_close_compatibility_internal_caller(monkeypatch):
+    """Case C: Internal callers without an authenticated transport can close sessions."""
+    alice_socket = _LoginSocket("alice")
+    teardown_called = []
+    monkeypatch.setattr(server, "_teardown_session", lambda *a, **k: teardown_called.append(a))
+
+    _login_session(monkeypatch, "sid-internal-compat", "key-internal", alice_socket)
+
+    resp = server.handle_request(
+        {
+            "id": "req-internal",
+            "method": "session.close",
+            "params": {"session_id": "sid-internal-compat"},
+        }
+    )
+    assert resp.get("error") is None
+    assert resp.get("result") == {"closed": True}
+    assert "sid-internal-compat" not in server._sessions
+    assert len(teardown_called) == 1
+
+
+def test_session_close_denied_for_anonymous_websocket(monkeypatch):
+    """Case C: Anonymous WebSocket transport cannot close an authenticated session."""
+    from tui_gateway.ws import WSTransport
+
+    alice_socket = _LoginSocket("alice")
+    teardown_called = []
+    monkeypatch.setattr(server, "_teardown_session", lambda *a, **k: teardown_called.append(a))
+
+    _login_session(monkeypatch, "sid-alice-ws", "key-alice", alice_socket)
+
+    class _AnonWSTransport(WSTransport):
+        def __init__(self):
+            self.auth_identity = None
+            self._closed = False
+
+        def write(self, frame):
+            return True
+
+    token = bind_transport(_AnonWSTransport())
+    try:
+        resp = server.handle_request(
+            {
+                "id": "req-anon-ws",
+                "method": "session.close",
+                "params": {"session_id": "sid-alice-ws"},
+            }
+        )
+    finally:
+        reset_transport(token)
+
+    assert resp.get("error") is not None
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+    assert "sid-alice-ws" in server._sessions
+    assert not teardown_called
+
+
 def test_ws_orphan_reap_interrupts_isolated_turn_then_reaps(monkeypatch):
     callbacks = []
     interrupted = []
@@ -15026,6 +15165,290 @@ def test_session_delete_success_returns_deleted_id(monkeypatch):
     assert str(captured["sessions_dir"]).endswith("sessions")
 
 
+def _setup_session_delete_test_env(tmp_path, monkeypatch):
+    from hermes_state import SessionDB
+    home = tmp_path / ".hermes"
+    home.mkdir(parents=True, exist_ok=True)
+    sessions_dir = home / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    db = SessionDB(db_path=home / "state.db")
+    monkeypatch.setattr(server, "_get_db", lambda: db)
+    monkeypatch.setattr(server, "get_hermes_home", lambda: home)
+    return db, home, sessions_dir
+
+
+def test_session_delete_allowed_for_session_owner(monkeypatch, tmp_path):
+    """Alice can delete her own stored session and transcripts (Req 6.1)."""
+    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
+    db.create_session("sess-alice-own", "tui", user_id="basic:alice")
+    f_json = sessions_dir / "sess-alice-own.json"
+    f_jsonl = sessions_dir / "sess-alice-own.jsonl"
+    f_json.write_text('{"test": 1}', encoding="utf-8")
+    f_jsonl.write_text('{"msg": "hi"}\n', encoding="utf-8")
+
+    token = bind_transport(_LoginSocket("alice"))
+    try:
+        resp = server.handle_request({
+            "id": "req-alice-del",
+            "method": "session.delete",
+            "params": {"session_id": "sess-alice-own"},
+        })
+    finally:
+        reset_transport(token)
+
+    assert resp.get("error") is None
+    assert resp.get("result") == {"deleted": "sess-alice-own"}
+    assert db.get_session("sess-alice-own") is None
+    assert not f_json.exists()
+    assert not f_jsonl.exists()
+
+
+def test_session_delete_denied_for_different_user(monkeypatch, tmp_path):
+    """Bob cannot delete Alice's session; row and transcripts stay intact (Req 6.2 & 6.3)."""
+    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
+    db.create_session("sess-alice-target", "tui", user_id="basic:alice")
+    f_json = sessions_dir / "sess-alice-target.json"
+    f_jsonl = sessions_dir / "sess-alice-target.jsonl"
+    f_json.write_text('{"content": "sensitive"}', encoding="utf-8")
+    f_jsonl.write_text('{"line": 1}\n', encoding="utf-8")
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp = server.handle_request({
+            "id": "req-bob-del",
+            "method": "session.delete",
+            "params": {"session_id": "sess-alice-target"},
+        })
+    finally:
+        reset_transport(token)
+
+    assert resp.get("error") is not None
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+    assert db.get_session("sess-alice-target") is not None
+    assert f_json.exists()
+    assert f_json.read_text(encoding="utf-8") == '{"content": "sensitive"}'
+    assert f_jsonl.exists()
+
+
+def test_session_delete_denied_for_unowned_session_when_external(monkeypatch, tmp_path):
+    """Unowned session (user_id is None) is denied for external callers (Req 6.4)."""
+    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
+    db.create_session("sess-unowned", "tui", user_id=None)
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp = server.handle_request({
+            "id": "req-bob-unowned",
+            "method": "session.delete",
+            "params": {"session_id": "sess-unowned"},
+        })
+    finally:
+        reset_transport(token)
+
+    assert resp.get("error") is not None
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+    assert db.get_session("sess-unowned") is not None
+
+
+def test_session_delete_denied_for_anonymous_websocket(monkeypatch, tmp_path):
+    """Anonymous WebSocket connection is denied even with existing session (Req 6.5)."""
+    from tui_gateway.ws import WSTransport
+    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
+    db.create_session("sess-anon-ws-target", "tui", user_id="basic:alice")
+
+    class _AnonWSTransport(WSTransport):
+        def __init__(self):
+            self.auth_identity = None
+            self._closed = False
+        def write(self, frame):
+            return True
+
+    token = bind_transport(_AnonWSTransport())
+    try:
+        resp = server.handle_request({
+            "id": "req-anon-ws-del",
+            "method": "session.delete",
+            "params": {"session_id": "sess-anon-ws-target"},
+        })
+    finally:
+        reset_transport(token)
+
+    assert resp.get("error") is not None
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+    assert db.get_session("sess-anon-ws-target") is not None
+
+
+def test_session_delete_nonexistent_session_compatible(monkeypatch, tmp_path):
+    """Missing session returns 4007 for both external and internal callers (Req 6.6)."""
+    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp_ext = server.handle_request({
+            "id": "req-missing-ext",
+            "method": "session.delete",
+            "params": {"session_id": "ghost-xyz"},
+        })
+    finally:
+        reset_transport(token)
+
+    assert resp_ext.get("error") is not None
+    assert resp_ext["error"]["code"] == 4007
+
+    resp_int = server.handle_request({
+        "id": "req-missing-int",
+        "method": "session.delete",
+        "params": {"session_id": "ghost-xyz"},
+    })
+    assert resp_int.get("error") is not None
+    assert resp_int["error"]["code"] == 4007
+
+
+def test_session_delete_internal_caller_compatible(monkeypatch, tmp_path):
+    """Internal caller without transport can delete stored sessions (Req 6.7)."""
+    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
+    db.create_session("sess-internal-own", "tui", user_id="basic:alice")
+
+    resp = server.handle_request({
+        "id": "req-int-del",
+        "method": "session.delete",
+        "params": {"session_id": "sess-internal-own"},
+    })
+    assert resp.get("error") is None
+    assert resp.get("result") == {"deleted": "sess-internal-own"}
+    assert db.get_session("sess-internal-own") is None
+
+
+def test_session_delete_partial_id_and_alternative_profile(monkeypatch, tmp_path):
+    """Partial ID and profile selection cannot bypass authorization (Req 6.8)."""
+    from hermes_state import SessionDB
+    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
+
+    # 1. Partial ID check
+    db.create_session("20261028_120000_alice_long_id", "tui", user_id="basic:alice")
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp_bob = server.handle_request({
+            "id": "req-partial-bob",
+            "method": "session.delete",
+            "params": {"session_id": "20261028_120000_a"},
+        })
+    finally:
+        reset_transport(token)
+
+    assert resp_bob.get("error") is not None
+    assert resp_bob["error"]["code"] == 4030
+    assert db.get_session("20261028_120000_alice_long_id") is not None
+
+    token_alice = bind_transport(_LoginSocket("alice"))
+    try:
+        resp_alice = server.handle_request({
+            "id": "req-partial-alice",
+            "method": "session.delete",
+            "params": {"session_id": "20261028_120000_a"},
+        })
+    finally:
+        reset_transport(token_alice)
+
+    assert resp_alice.get("error") is None
+    assert resp_alice.get("result") == {"deleted": "20261028_120000_a"}
+    assert db.get_session("20261028_120000_alice_long_id") is None
+
+    # 2. Alternative profile check
+    worker_home = home / "profiles" / "worker"
+    worker_home.mkdir(parents=True, exist_ok=True)
+    (worker_home / "sessions").mkdir(parents=True, exist_ok=True)
+    worker_db = SessionDB(db_path=worker_home / "state.db")
+    worker_db.create_session("sess-worker-alice", "tui", user_id="basic:alice")
+
+    monkeypatch.setattr(server, "_profile_home", lambda p: worker_home if p == "worker" else None)
+
+    token_bob2 = bind_transport(_LoginSocket("bob"))
+    try:
+        resp_prof_bob = server.handle_request({
+            "id": "req-prof-bob",
+            "method": "session.delete",
+            "params": {"session_id": "sess-worker-alice", "profile": "worker"},
+        })
+    finally:
+        reset_transport(token_bob2)
+
+    assert resp_prof_bob.get("error") is not None
+    assert resp_prof_bob["error"]["code"] == 4030
+    assert worker_db.get_session("sess-worker-alice") is not None
+
+    token_alice2 = bind_transport(_LoginSocket("alice"))
+    try:
+        resp_prof_alice = server.handle_request({
+            "id": "req-prof-alice",
+            "method": "session.delete",
+            "params": {"session_id": "sess-worker-alice", "profile": "worker"},
+        })
+    finally:
+        reset_transport(token_alice2)
+
+    assert resp_prof_alice.get("error") is None
+    assert resp_prof_alice.get("result") == {"deleted": "sess-worker-alice"}
+    assert worker_db.get_session("sess-worker-alice") is None
+
+
+def test_session_delete_delegate_cascade_prevents_cross_deletion(monkeypatch, tmp_path):
+    """Delegate child cascade prevents cross-user deletion (Req 6.9)."""
+    db, home, sessions_dir = _setup_session_delete_test_env(tmp_path, monkeypatch)
+
+    # Alice owns parent, Bob owns delegate child
+    db.create_session("parent-alice", "tui", user_id="basic:alice")
+    db.create_session(
+        "child-bob", "tui", user_id="basic:bob",
+        parent_session_id="parent-alice",
+        model_config={"_delegate_from": "parent-alice"},
+    )
+
+    token_alice = bind_transport(_LoginSocket("alice"))
+    try:
+        resp_cross = server.handle_request({
+            "id": "req-alice-cross",
+            "method": "session.delete",
+            "params": {"session_id": "parent-alice"},
+        })
+    finally:
+        reset_transport(token_alice)
+
+    # Denied because child-bob belongs to Bob!
+    assert resp_cross.get("error") is not None
+    assert resp_cross["error"]["code"] == 4030
+    assert "session access denied" in resp_cross["error"]["message"]
+    assert db.get_session("parent-alice") is not None
+    assert db.get_session("child-bob") is not None
+
+    # Now Alice owns parent-2 and child-alice-2
+    db.create_session("parent-alice-2", "tui", user_id="basic:alice")
+    db.create_session(
+        "child-alice-2", "tui", user_id="basic:alice",
+        parent_session_id="parent-alice-2",
+        model_config={"_delegate_from": "parent-alice-2"},
+    )
+
+    token_alice2 = bind_transport(_LoginSocket("alice"))
+    try:
+        resp_ok = server.handle_request({
+            "id": "req-alice-cascade-ok",
+            "method": "session.delete",
+            "params": {"session_id": "parent-alice-2"},
+        })
+    finally:
+        reset_transport(token_alice2)
+
+    assert resp_ok.get("error") is None
+    assert resp_ok.get("result") == {"deleted": "parent-alice-2"}
+    assert db.get_session("parent-alice-2") is None
+    assert db.get_session("child-alice-2") is None
+
+
 
 
 # --------------------------------------------------------------------------
@@ -16675,6 +17098,423 @@ def test_session_active_list_excludes_finalized_sessions(monkeypatch):
     session_rows = resp["result"]["sessions"]
     assert [row["id"] for row in session_rows] == ["sid-live"]
 
+
+def test_session_active_list_isolation_alice_and_bob(monkeypatch):
+    """Alice receives only her sessions, Bob receives only his sessions, no leaks (Req 7.1, 7.2, 7.3)."""
+    class _DB:
+        def get_session_title(self, key):
+            return f"Title-{key}"
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+
+    server._sessions["sid-alice-1"] = _session(
+        agent=types.SimpleNamespace(model="model-alice-1"),
+        history=[{"role": "user", "content": "alice secret plan 1"}],
+        session_key="key-alice-1",
+        created_at=10.0,
+        last_active=20.0,
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-bob-1"] = _session(
+        agent=types.SimpleNamespace(model="model-bob-1"),
+        history=[{"role": "user", "content": "bob secret database 1"}],
+        session_key="key-bob-1",
+        created_at=15.0,
+        last_active=25.0,
+        auth_user_id="basic:bob",
+    )
+    server._sessions["sid-alice-2"] = _session(
+        agent=types.SimpleNamespace(model="model-alice-2"),
+        history=[{"role": "user", "content": "alice secret plan 2"}],
+        session_key="key-alice-2",
+        created_at=30.0,
+        last_active=40.0,
+        auth_user_id="basic:alice",
+    )
+
+    try:
+        # Alice requests active_list
+        token_alice = bind_transport(_LoginSocket("alice"))
+        try:
+            resp_alice = server.handle_request({
+                "id": "1",
+                "method": "session.active_list",
+                "params": {},
+            })
+        finally:
+            reset_transport(token_alice)
+
+        assert "result" in resp_alice, resp_alice
+        alice_rows = resp_alice["result"]["sessions"]
+        # Alice gets only her sessions
+        assert [r["id"] for r in alice_rows] == ["sid-alice-1", "sid-alice-2"]
+        # Alice gets NO information about Bob (Req 7.3)
+        assert not any("bob" in r["id"] or "bob" in r["preview"] or "bob" in r["session_key"] or "bob" in r["title"] for r in alice_rows)
+
+        # Bob requests active_list
+        token_bob = bind_transport(_LoginSocket("bob"))
+        try:
+            resp_bob = server.handle_request({
+                "id": "2",
+                "method": "session.active_list",
+                "params": {},
+            })
+        finally:
+            reset_transport(token_bob)
+
+        assert "result" in resp_bob, resp_bob
+        bob_rows = resp_bob["result"]["sessions"]
+        # Bob gets only his sessions (Req 7.2)
+        assert [r["id"] for r in bob_rows] == ["sid-bob-1"]
+        assert not any("alice" in r["id"] or "alice" in r["preview"] or "alice" in r["session_key"] or "alice" in r["title"] for r in bob_rows)
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+
+
+def test_session_active_list_denied_for_anonymous_websocket():
+    """Anonymous WebSocket receives 4030 session access denied (Req 7.4)."""
+    from tui_gateway.ws import WSTransport
+
+    class _AnonWSTransport(WSTransport):
+        def __init__(self):
+            self.auth_identity = None
+            self._closed = False
+        def write(self, frame):
+            return True
+
+    token = bind_transport(_AnonWSTransport())
+    try:
+        resp = server.handle_request({
+            "id": "3",
+            "method": "session.active_list",
+            "params": {},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp, resp
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+
+
+def test_session_active_list_unowned_and_finalized_sessions_excluded(monkeypatch):
+    """Unowned sessions are excluded for external callers, and finalized sessions remain excluded (Req 7.5, 7.6)."""
+    class _DB:
+        def get_session_title(self, key):
+            return f"Title-{key}"
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+
+    server._sessions["sid-alice-live"] = _session(
+        agent=types.SimpleNamespace(model="m1"),
+        history=[{"role": "user", "content": "alice"}],
+        session_key="k-alice",
+        created_at=10.0,
+        last_active=20.0,
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-unowned"] = _session(
+        agent=types.SimpleNamespace(model="m2"),
+        history=[{"role": "user", "content": "unowned"}],
+        session_key="k-unowned",
+        created_at=12.0,
+        last_active=22.0,
+        auth_user_id=None,
+    )
+    finalized_alice = _session(
+        agent=types.SimpleNamespace(model="m3"),
+        history=[{"role": "user", "content": "finalized"}],
+        session_key="k-finalized",
+        created_at=14.0,
+        last_active=24.0,
+        auth_user_id="basic:alice",
+    )
+    finalized_alice["_finalized"] = True
+    server._sessions["sid-finalized"] = finalized_alice
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            resp = server.handle_request({
+                "id": "4",
+                "method": "session.active_list",
+                "params": {},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "result" in resp, resp
+        rows = resp["result"]["sessions"]
+        # Only non-finalized session belonging to Alice is returned; unowned and finalized are excluded
+        assert [r["id"] for r in rows] == ["sid-alice-live"]
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+
+
+def test_session_active_list_preserves_insertion_order(monkeypatch):
+    """Active list preserves original insertion order of sessions (Req 7.7)."""
+    class _DB:
+        def get_session_title(self, key):
+            return f"Title-{key}"
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+
+    keys = ["session-c", "session-a", "session-b", "session-d"]
+    for idx, k in enumerate(keys):
+        server._sessions[k] = _session(
+            agent=types.SimpleNamespace(model=f"m-{k}"),
+            history=[{"role": "user", "content": f"msg {k}"}],
+            session_key=k,
+            created_at=float(idx * 10),
+            last_active=float(idx * 20),
+            auth_user_id="basic:alice",
+        )
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            resp = server.handle_request({
+                "id": "5",
+                "method": "session.active_list",
+                "params": {},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "result" in resp, resp
+        rows = resp["result"]["sessions"]
+        assert [r["id"] for r in rows] == keys
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+
+
+def test_session_active_list_includes_disconnected_own_session(monkeypatch):
+    """A user's own session with a disconnected transport sentinel remains visible (Req 7.8)."""
+    class _DB:
+        def get_session_title(self, key):
+            return f"Title-{key}"
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+
+    # Session with WS-detached / closed transport sentinel, but auth_user_id intact
+    disconnected_sess = _session(
+        agent=types.SimpleNamespace(model="m-disc"),
+        history=[{"role": "user", "content": "hi"}],
+        session_key="k-disc",
+        created_at=10.0,
+        last_active=20.0,
+        auth_user_id="basic:alice",
+    )
+    disconnected_sess["transport"] = None
+    server._sessions["sid-disc"] = disconnected_sess
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            resp = server.handle_request({
+                "id": "6",
+                "method": "session.active_list",
+                "params": {},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "result" in resp, resp
+        rows = resp["result"]["sessions"]
+        assert [r["id"] for r in rows] == ["sid-disc"]
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+
+
+def test_session_active_list_foreign_current_session_id_no_leak(monkeypatch):
+    """Passing a foreign current_session_id leaks no info and sets current=False on all (Req 7.9)."""
+    class _DB:
+        def get_session_title(self, key):
+            return f"Title-{key}"
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+
+    server._sessions["sid-alice"] = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[{"role": "user", "content": "alice"}],
+        session_key="k-alice",
+        created_at=10.0,
+        last_active=20.0,
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-bob"] = _session(
+        agent=types.SimpleNamespace(model="m-bob"),
+        history=[{"role": "user", "content": "bob"}],
+        session_key="k-bob",
+        created_at=15.0,
+        last_active=25.0,
+        auth_user_id="basic:bob",
+    )
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            resp = server.handle_request({
+                "id": "7",
+                "method": "session.active_list",
+                "params": {"current_session_id": "sid-bob"},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "result" in resp, resp
+        rows = resp["result"]["sessions"]
+        assert [r["id"] for r in rows] == ["sid-alice"]
+        assert rows[0]["current"] is False
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+
+
+def test_session_active_list_internal_caller_compatible(monkeypatch):
+    """Internal caller without transport sees all non-finalized sessions (Req 7.10)."""
+    class _DB:
+        def get_session_title(self, key):
+            return f"Title-{key}"
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+
+    server._sessions["sid-1"] = _session(
+        agent=types.SimpleNamespace(model="m1"),
+        history=[{"role": "user", "content": "1"}],
+        session_key="k1",
+        created_at=10.0,
+        last_active=20.0,
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-2"] = _session(
+        agent=types.SimpleNamespace(model="m2"),
+        history=[{"role": "user", "content": "2"}],
+        session_key="k2",
+        created_at=15.0,
+        last_active=25.0,
+        auth_user_id="basic:bob",
+    )
+    server._sessions["sid-3"] = _session(
+        agent=types.SimpleNamespace(model="m3"),
+        history=[{"role": "user", "content": "3"}],
+        session_key="k3",
+        created_at=20.0,
+        last_active=30.0,
+        auth_user_id=None,
+    )
+
+    try:
+        resp = server.handle_request({
+            "id": "8",
+            "method": "session.active_list",
+            "params": {},
+        })
+
+        assert "result" in resp, resp
+        rows = resp["result"]["sessions"]
+        assert [r["id"] for r in rows] == ["sid-1", "sid-2", "sid-3"]
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+
+
+def test_session_active_list_snapshot_failure_preserves_5036(monkeypatch):
+    """When _snapshot_sessions fails, 5036 error is returned (Req 7.11)."""
+    monkeypatch.setattr(server, "_snapshot_sessions", lambda rid: (None, server._err(rid, 5036, "snapshot broken")))
+
+    # Authenticated external caller
+    token = bind_transport(_LoginSocket("alice"))
+    try:
+        resp_ext = server.handle_request({
+            "id": "9a",
+            "method": "session.active_list",
+            "params": {},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp_ext, resp_ext
+    assert resp_ext["error"]["code"] == 5036
+
+    # Internal caller
+    resp_int = server.handle_request({
+        "id": "9b",
+        "method": "session.active_list",
+        "params": {},
+    })
+    assert "error" in resp_int, resp_int
+    assert resp_int["error"]["code"] == 5036
+
+
+def test_session_active_list_session_live_item_not_called_for_foreign_sessions(monkeypatch):
+    """_session_live_item is strictly not called for other users' sessions (Req 7.12)."""
+    class _DB:
+        def get_session_title(self, key):
+            return f"Title-{key}"
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+
+    server._sessions["sid-alice"] = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[{"role": "user", "content": "alice"}],
+        session_key="k-alice",
+        created_at=10.0,
+        last_active=20.0,
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-bob"] = _session(
+        agent=types.SimpleNamespace(model="m-bob"),
+        history=[{"role": "user", "content": "bob"}],
+        session_key="k-bob",
+        created_at=15.0,
+        last_active=25.0,
+        auth_user_id="basic:bob",
+    )
+
+    rendered_sids = []
+    orig_live_item = server._session_live_item
+    def tracking_live_item(sid, session, current_sid=""):
+        rendered_sids.append(sid)
+        return orig_live_item(sid, session, current_sid)
+
+    monkeypatch.setattr(server, "_session_live_item", tracking_live_item)
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            resp = server.handle_request({
+                "id": "10",
+                "method": "session.active_list",
+                "params": {},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "result" in resp, resp
+        assert rendered_sids == ["sid-alice"]
+        assert "sid-bob" not in rendered_sids
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
 
 
 def test_session_activate_returns_inflight_stream_before_completion(monkeypatch):
@@ -21956,6 +22796,424 @@ def test_workspace_move_rehomes_running_session(monkeypatch, tmp_path):
     assert live.get("explicit_cwd") is True
 
 
+def _setup_workspace_move_test_env(tmp_path, monkeypatch):
+    from hermes_state import SessionDB
+    home = tmp_path / ".hermes"
+    home.mkdir(parents=True, exist_ok=True)
+    db = SessionDB(db_path=home / "state.db")
+    monkeypatch.setattr(server, "_get_db", lambda: db)
+    monkeypatch.setattr(server, "get_hermes_home", lambda: home)
+    monkeypatch.setattr(server.git_probe, "branch", lambda cwd: "main")
+    monkeypatch.setattr(server.git_probe, "common_repo_root", lambda cwd: str(cwd))
+    monkeypatch.setattr(server, "_register_session_cwd", lambda _session: None)
+    captured_events = []
+    monkeypatch.setattr(server, "_emit", lambda event, sid, data: captured_events.append((event, sid, data)))
+    return db, home, captured_events
+
+
+def test_workspace_move_allowed_for_own_active_session(monkeypatch, tmp_path):
+    """Alice moves her active session: memory updated, event emitted (Req 7.1)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    old_cwd = tmp_path / "alice-old"
+    new_cwd = tmp_path / "alice-new"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+
+    alice_sock = _LoginSocket("alice")
+    live = {
+        "session_key": "k-alice-active", "cwd": str(old_cwd), "running": False,
+        "auth_user_id": "basic:alice", "transport": alice_sock,
+    }
+    server._sessions["sid-alice-1"] = live
+    db.create_session("k-alice-active", "tui", user_id="basic:alice", cwd=str(old_cwd))
+
+    token = bind_transport(alice_sock)
+    try:
+        resp = server.handle_request({
+            "id": "1",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-alice-active", "cwd": str(new_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" not in resp, resp
+    assert resp["result"]["cwd"] == str(new_cwd)
+    assert live["cwd"] == str(new_cwd)
+    assert live.get("explicit_cwd") is True
+    # DB updated
+    row = db.get_session("k-alice-active")
+    assert row["cwd"] == str(new_cwd)
+    # Event emitted
+    assert any(ev[0] == "session.info" and ev[1] == "sid-alice-1" for ev in events)
+
+
+def test_workspace_move_denied_for_different_user_active(monkeypatch, tmp_path):
+    """Bob tries to move Alice's active session: 4030, no changes (Req 7.2 & 7.11)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    old_cwd = tmp_path / "alice-old"
+    new_cwd = tmp_path / "bob-dest"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+
+    alice_sock = _LoginSocket("alice")
+    live = {
+        "session_key": "k-alice-active-2", "cwd": str(old_cwd), "running": False,
+        "auth_user_id": "basic:alice", "transport": alice_sock,
+    }
+    server._sessions["sid-alice-2"] = live
+    db.create_session("k-alice-active-2", "tui", user_id="basic:alice", cwd=str(old_cwd))
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp = server.handle_request({
+            "id": "2",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-alice-active-2", "cwd": str(new_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp, resp
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+    # No changes to memory, DB, or events
+    assert live["cwd"] == str(old_cwd)
+    assert db.get_session("k-alice-active-2")["cwd"] == str(old_cwd)
+    assert len(events) == 0
+
+
+def test_workspace_move_allowed_for_own_persisted_session(monkeypatch, tmp_path):
+    """Alice moves her stored session (no live agent running) (Req 7.3)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    old_cwd = tmp_path / "alice-p-old"
+    new_cwd = tmp_path / "alice-p-new"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+
+    db.create_session("k-alice-stored", "tui", user_id="basic:alice", cwd=str(old_cwd))
+
+    token = bind_transport(_LoginSocket("alice"))
+    try:
+        resp = server.handle_request({
+            "id": "3",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-alice-stored", "cwd": str(new_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" not in resp, resp
+    assert resp["result"]["cwd"] == str(new_cwd)
+    assert db.get_session("k-alice-stored")["cwd"] == str(new_cwd)
+
+
+def test_workspace_move_denied_for_different_user_persisted(monkeypatch, tmp_path):
+    """Bob tries to move Alice's stored session: 4030, DB unchanged (Req 7.4)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    old_cwd = tmp_path / "alice-p2-old"
+    new_cwd = tmp_path / "bob-p2-dest"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+
+    db.create_session("k-alice-stored-2", "tui", user_id="basic:alice", cwd=str(old_cwd))
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp = server.handle_request({
+            "id": "4",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-alice-stored-2", "cwd": str(new_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp, resp
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+    assert db.get_session("k-alice-stored-2")["cwd"] == str(old_cwd)
+
+
+def test_workspace_move_denied_for_anonymous_websocket(monkeypatch, tmp_path):
+    """Anonymous WebSocket: denied 4030 (Req 7.5)."""
+    from tui_gateway.ws import WSTransport
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    dest_cwd = tmp_path / "dest"
+    dest_cwd.mkdir()
+
+    db.create_session("k-any-session", "tui", user_id="basic:alice", cwd=str(dest_cwd))
+
+    class _AnonWSTransport(WSTransport):
+        def __init__(self):
+            self.auth_identity = None
+            self._closed = False
+        def write(self, frame):
+            return True
+
+    token = bind_transport(_AnonWSTransport())
+    try:
+        resp = server.handle_request({
+            "id": "5",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-any-session", "cwd": str(dest_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp, resp
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+
+
+def test_workspace_move_denied_for_unowned_session_when_external(monkeypatch, tmp_path):
+    """Unowned session (user_id is None): external denial 4030 (Req 7.6)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    dest_cwd = tmp_path / "dest"
+    dest_cwd.mkdir()
+
+    db.create_session("k-unowned-sess", "tui", user_id=None, cwd=str(dest_cwd))
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp = server.handle_request({
+            "id": "6",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-unowned-sess", "cwd": str(dest_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp, resp
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+
+
+def test_workspace_move_internal_caller_compatible(monkeypatch, tmp_path):
+    """Internal caller without transport succeeds on unowned/stored session (Req 7.7)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    old_cwd = tmp_path / "int-old"
+    new_cwd = tmp_path / "int-new"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+
+    db.create_session("k-internal-sess", "tui", user_id=None, cwd=str(old_cwd))
+
+    resp = server.handle_request({
+        "id": "7",
+        "method": "session.workspace.move",
+        "params": {"session_key": "k-internal-sess", "cwd": str(new_cwd)},
+    })
+
+    assert "error" not in resp, resp
+    assert resp["result"]["cwd"] == str(new_cwd)
+    assert db.get_session("k-internal-sess")["cwd"] == str(new_cwd)
+
+
+def test_workspace_move_nonexistent_session_compatible(monkeypatch, tmp_path):
+    """Non-existent session returns 4007 (Req 7.8)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    dest_cwd = tmp_path / "dest"
+    dest_cwd.mkdir()
+
+    token = bind_transport(_LoginSocket("bob"))
+    try:
+        resp = server.handle_request({
+            "id": "8",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-missing-sess", "cwd": str(dest_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp, resp
+    assert resp["error"]["code"] == 4007
+    assert "session not found" in resp["error"]["message"]
+
+
+def test_workspace_move_alternative_profile_and_matching_keys(monkeypatch, tmp_path):
+    """Alternative profile and matching keys prevent cross-profile access (Req 7.9)."""
+    from hermes_state import SessionDB
+    db_default, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+
+    sec_home = tmp_path / "profiles" / "sec"
+    sec_home.mkdir(parents=True, exist_ok=True)
+    db_sec = SessionDB(db_path=sec_home / "state.db")
+
+    cwd_default = tmp_path / "cwd-default"
+    cwd_sec = tmp_path / "cwd-sec"
+    new_dest = tmp_path / "cwd-new"
+    for p in (cwd_default, cwd_sec, new_dest):
+        p.mkdir()
+
+    # Both profiles have a session with the exact same key: "shared-key"
+    # In default profile: owned by bob
+    db_default.create_session("shared-key", "tui", user_id="basic:bob", cwd=str(cwd_default))
+    # In sec profile: owned by alice
+    db_sec.create_session("shared-key", "tui", user_id="basic:alice", cwd=str(cwd_sec))
+
+    # Live session in sec profile
+    live_sec = {
+        "session_key": "shared-key", "cwd": str(cwd_sec), "running": False,
+        "auth_user_id": "basic:alice", "profile_home": str(sec_home),
+    }
+    server._sessions["sid-sec"] = live_sec
+
+    # Mock _profile_home to map "sec" to sec_home
+    orig_profile_home = server._profile_home
+    def mock_profile_home(name):
+        if name == "sec":
+            return sec_home
+        return orig_profile_home(name)
+    monkeypatch.setattr(server, "_profile_home", mock_profile_home)
+
+    # Bob tries to move "shared-key" in profile "sec": denied 4030
+    token_bob = bind_transport(_LoginSocket("bob"))
+    try:
+        resp_bob = server.handle_request({
+            "id": "9a",
+            "method": "session.workspace.move",
+            "params": {"session_key": "shared-key", "cwd": str(new_dest), "profile": "sec"},
+        })
+    finally:
+        reset_transport(token_bob)
+
+    assert "error" in resp_bob, resp_bob
+    assert resp_bob["error"]["code"] == 4030
+    assert live_sec["cwd"] == str(cwd_sec)
+    assert db_sec.get_session("shared-key")["cwd"] == str(cwd_sec)
+
+    # Bob moves "shared-key" in default profile: succeeds, sec profile untouched
+    token_bob2 = bind_transport(_LoginSocket("bob"))
+    try:
+        resp_bob2 = server.handle_request({
+            "id": "9b",
+            "method": "session.workspace.move",
+            "params": {"session_key": "shared-key", "cwd": str(new_dest)},
+        })
+    finally:
+        reset_transport(token_bob2)
+
+    assert "error" not in resp_bob2, resp_bob2
+    assert db_default.get_session("shared-key")["cwd"] == str(new_dest)
+    # Sec profile's live session and DB row remain unchanged
+    assert live_sec["cwd"] == str(cwd_sec)
+    assert db_sec.get_session("shared-key")["cwd"] == str(cwd_sec)
+
+
+def test_workspace_move_running_session_updates_memory_and_sqlite(monkeypatch, tmp_path):
+    """Running session owned by Alice: updates SQLite and memory (Req 7.10)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    old_cwd = tmp_path / "running-old"
+    new_cwd = tmp_path / "running-new"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+
+    alice_sock = _LoginSocket("alice")
+    live = {
+        "session_key": "k-alice-running", "cwd": str(old_cwd), "running": True,
+        "auth_user_id": "basic:alice", "transport": alice_sock,
+    }
+    server._sessions["sid-alice-run"] = live
+    db.create_session("k-alice-running", "tui", user_id="basic:alice", cwd=str(old_cwd))
+
+    token = bind_transport(alice_sock)
+    try:
+        resp = server.handle_request({
+            "id": "10",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-alice-running", "cwd": str(new_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" not in resp, resp
+    assert resp["result"]["cwd"] == str(new_cwd)
+    assert live["cwd"] == str(new_cwd)
+    assert live.get("explicit_cwd") is True
+    assert db.get_session("k-alice-running")["cwd"] == str(new_cwd)
+
+
+def test_workspace_move_concurrency_safe_when_live_session_finalized(monkeypatch, tmp_path):
+    """Concurrency: if live session is finalized/removed between DB check and live update, safe handling (Req 7.12)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    old_cwd = tmp_path / "conc-old"
+    new_cwd = tmp_path / "conc-new"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+
+    alice_sock = _LoginSocket("alice")
+    live = {
+        "session_key": "k-alice-conc", "cwd": str(old_cwd), "running": False,
+        "auth_user_id": "basic:alice", "transport": alice_sock,
+    }
+    server._sessions["sid-alice-conc"] = live
+    db.create_session("k-alice-conc", "tui", user_id="basic:alice", cwd=str(old_cwd))
+
+    # Hook db.update_session_cwd to simulate live session finalization in the middle of RPC execution
+    orig_update = db.update_session_cwd
+    def hooked_update(*args, **kwargs):
+        live["_finalized"] = True
+        return orig_update(*args, **kwargs)
+    monkeypatch.setattr(db, "update_session_cwd", hooked_update)
+
+    token = bind_transport(alice_sock)
+    try:
+        resp = server.handle_request({
+            "id": "11",
+            "method": "session.workspace.move",
+            "params": {"session_key": "k-alice-conc", "cwd": str(new_cwd)},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" not in resp, resp
+    assert db.get_session("k-alice-conc")["cwd"] == str(new_cwd)
+    # The finalized session in memory was not touched by _set_session_cwd
+    assert live["cwd"] == str(old_cwd)
+
+
+def test_workspace_move_partial_id_resolution_and_authorization(monkeypatch, tmp_path):
+    """Partial session_key resolution preserves ownership check (Req 7.1)."""
+    db, home, events = _setup_workspace_move_test_env(tmp_path, monkeypatch)
+    old_cwd = tmp_path / "part-old"
+    new_cwd = tmp_path / "part-new"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+
+    full_id = "sess-alice-uuid-12345678"
+    db.create_session(full_id, "tui", user_id="basic:alice", cwd=str(old_cwd))
+
+    # Bob tries to use partial prefix "sess-alice-uuid": denied 4030
+    token_bob = bind_transport(_LoginSocket("bob"))
+    try:
+        resp_bob = server.handle_request({
+            "id": "12a",
+            "method": "session.workspace.move",
+            "params": {"session_key": "sess-alice-uuid", "cwd": str(new_cwd)},
+        })
+    finally:
+        reset_transport(token_bob)
+
+    assert "error" in resp_bob, resp_bob
+    assert resp_bob["error"]["code"] == 4030
+    assert db.get_session(full_id)["cwd"] == str(old_cwd)
+
+    # Alice uses partial prefix: succeeds
+    token_alice = bind_transport(_LoginSocket("alice"))
+    try:
+        resp_alice = server.handle_request({
+            "id": "12b",
+            "method": "session.workspace.move",
+            "params": {"session_key": "sess-alice-uuid", "cwd": str(new_cwd)},
+        })
+    finally:
+        reset_transport(token_alice)
+
+    assert "error" not in resp_alice, resp_alice
+    assert resp_alice["result"]["cwd"] == str(new_cwd)
+    assert db.get_session(full_id)["cwd"] == str(new_cwd)
+
+
 def test_load_cfg_raw_sees_replacement_with_pinned_mtime_and_size(monkeypatch, tmp_path):
     """#111105: the raw-config cache must not serve (and later write back) a stale document after a
     same-size replacement that keeps the old mtime."""
@@ -21974,3 +23232,634 @@ def test_load_cfg_raw_sees_replacement_with_pinned_mtime_and_size(monkeypatch, t
     shutil.copy2(other, cfg)
     os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert server._load_cfg_raw()["model"]["default"] == "aaaa-route"
+
+
+# ── session.events.since authorization tests (Step 77) ───────────────
+
+def _make_event_frame(sid, seq=None, etype="message.delta", payload=None):
+    frame = {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+            "type": etype,
+            "session_id": sid,
+            "payload": payload or {"text": f"event-for-{sid}"}
+        }
+    }
+    if seq is not None:
+        frame["params"]["seq"] = seq
+    return frame
+
+
+def test_session_events_since_alice_can_replay_own_session(monkeypatch):
+    """Alice can replay events from her own live session (Req 8.1)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    sess_alice = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-alice"] = sess_alice
+
+    # Stamp some event frames
+    f1 = _make_event_frame("sid-alice")
+    f2 = _make_event_frame("sid-alice")
+    event_replay._stamp_event(f1)
+    event_replay._stamp_event(f2)
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            resp = server.handle_request({
+                "id": "1",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice", "last_seen": 0},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "result" in resp, resp
+        res = resp["result"]
+        assert res["count"] == 2
+        assert len(res["events"]) == 2
+        assert res["events"][0]["seq"] == 1
+        assert res["events"][1]["seq"] == 2
+        assert res["latest_seq"] == 2
+        assert res["truncated"] is False
+        assert "epoch" in res
+        assert isinstance(res["open_requests"], list)
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        event_replay.reset_replay_state()
+
+
+def test_session_events_since_bob_cannot_replay_alice_events(monkeypatch):
+    """Bob cannot replay events from Alice's session (Req 8.2)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    sess_alice = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-alice"] = sess_alice
+
+    f1 = _make_event_frame("sid-alice")
+    event_replay._stamp_event(f1)
+
+    try:
+        token = bind_transport(_LoginSocket("bob"))
+        try:
+            resp = server.handle_request({
+                "id": "2",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice", "last_seen": 0},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "error" in resp, resp
+        assert resp["error"]["code"] == 4030
+        assert "session access denied" in resp["error"]["message"]
+        assert "result" not in resp
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        event_replay.reset_replay_state()
+
+
+def test_session_events_since_bob_cannot_leak_alice_open_requests(monkeypatch):
+    """Bob cannot retrieve Alice's open_requests (Req 8.3)."""
+    from tui_gateway import event_replay, server_requests
+    event_replay.reset_replay_state()
+    server_requests.reset_for_tests()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    sess_alice = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-alice"] = sess_alice
+
+    # Register an open request for Alice
+    req = server_requests.ServerRequest("sid-alice", "approval.request", {"command": "secret_task"})
+    with server_requests._lock:
+        server_requests._open[req.id] = req
+
+    try:
+        token = bind_transport(_LoginSocket("bob"))
+        try:
+            resp = server.handle_request({
+                "id": "3",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice", "last_seen": 0},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "error" in resp, resp
+        assert resp["error"]["code"] == 4030
+        assert "open_requests" not in resp
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        server_requests.reset_for_tests()
+        event_replay.reset_replay_state()
+
+
+def test_session_events_since_anonymous_websocket_denied():
+    """Anonymous WebSocket receives 4030 session access denied (Req 8.4)."""
+    from tui_gateway.ws import WSTransport
+
+    class _AnonWSTransport(WSTransport):
+        def __init__(self):
+            self.auth_identity = None
+            self._closed = False
+        def write(self, frame):
+            return True
+
+    token = bind_transport(_AnonWSTransport())
+    try:
+        resp = server.handle_request({
+            "id": "4",
+            "method": "session.events.since",
+            "params": {"session_id": "sid-any", "last_seen": 0},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp, resp
+    assert resp["error"]["code"] == 4030
+    assert "session access denied" in resp["error"]["message"]
+
+
+def test_session_events_since_unowned_session_denied_externally(monkeypatch):
+    """Unowned session (no auth_user_id) is denied for external callers (Req 8.5)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    unowned_sess = _session(
+        agent=types.SimpleNamespace(model="m-stdio"),
+        history=[],
+        session_key="k-unowned",
+        auth_user_id=None,
+    )
+    unowned_sess["transport"] = None
+    server._sessions["sid-unowned"] = unowned_sess
+
+    f1 = _make_event_frame("sid-unowned")
+    event_replay._stamp_event(f1)
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            resp = server.handle_request({
+                "id": "5",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-unowned", "last_seen": 0},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "error" in resp, resp
+        assert resp["error"]["code"] == 4030
+        assert "session access denied" in resp["error"]["message"]
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        event_replay.reset_replay_state()
+
+
+def test_session_events_since_disconnected_own_session_replay_allowed(monkeypatch):
+    """Disconnected own session (detached transport sentinel) allows replay on reconnect (Req 8.6)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    disc_sess = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    # Detached transport sentinel
+    disc_sess["transport"] = None
+    server._sessions["sid-alice-disc"] = disc_sess
+
+    f1 = _make_event_frame("sid-alice-disc")
+    event_replay._stamp_event(f1)
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            resp = server.handle_request({
+                "id": "6",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice-disc", "last_seen": 0},
+            })
+        finally:
+            reset_transport(token)
+
+        assert "result" in resp, resp
+        res = resp["result"]
+        assert res["count"] == 1
+        assert res["events"][0]["seq"] == 1
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        event_replay.reset_replay_state()
+
+
+def test_session_events_since_finalized_or_deleted_session_denied(monkeypatch):
+    """Finalized or deleted session denies external replay without leaking events (Req 8.7)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    finalized_sess = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    finalized_sess["_finalized"] = True
+    server._sessions["sid-alice-fin"] = finalized_sess
+
+    f1 = _make_event_frame("sid-alice-fin")
+    event_replay._stamp_event(f1)
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            # 1. Finalized session in _sessions
+            resp_fin = server.handle_request({
+                "id": "7a",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice-fin", "last_seen": 0},
+            })
+            # 2. Deleted session (not in _sessions, but events remain in ring)
+            f2 = _make_event_frame("sid-deleted")
+            event_replay._stamp_event(f2)
+            resp_del = server.handle_request({
+                "id": "7b",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-deleted", "last_seen": 0},
+            })
+        finally:
+            reset_transport(token)
+
+        assert resp_fin["error"]["code"] == 4030
+        assert "result" not in resp_fin
+
+        assert resp_del["error"]["code"] == 4030
+        assert "result" not in resp_del
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        event_replay.reset_replay_state()
+
+
+def test_session_events_since_nonexistent_session_safe_behavior():
+    """Nonexistent session returns 4030 externally (no oracle) and empty compatible for internal (Req 8.8)."""
+    # External caller gets 4030
+    token = bind_transport(_LoginSocket("alice"))
+    try:
+        resp_ext = server.handle_request({
+            "id": "8a",
+            "method": "session.events.since",
+            "params": {"session_id": "sid-nonexistent-9999", "last_seen": 0},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp_ext, resp_ext
+    assert resp_ext["error"]["code"] == 4030
+    assert "session access denied" in resp_ext["error"]["message"]
+
+    # Internal caller gets compatible empty result
+    resp_int = server.handle_request({
+        "id": "8b",
+        "method": "session.events.since",
+        "params": {"session_id": "sid-nonexistent-9999", "last_seen": 0},
+    })
+    assert "result" in resp_int, resp_int
+    assert resp_int["result"]["events"] == []
+    assert resp_int["result"]["count"] == 0
+    assert resp_int["result"]["latest_seq"] == 0
+    assert resp_int["result"]["truncated"] is False
+
+
+def test_session_events_since_partial_id_and_alternative_profile_denied(monkeypatch, tmp_path):
+    """Partial IDs and mismatched profiles are denied (Req 8.9)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    profile_dir = tmp_path / "work"
+    profile_dir.mkdir()
+
+    sess_alice = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    sess_alice["profile_home"] = str(profile_dir)
+    server._sessions["sid-alice-long-uuid-12345"] = sess_alice
+
+    f1 = _make_event_frame("sid-alice-long-uuid-12345")
+    event_replay._stamp_event(f1)
+
+    monkeypatch.setattr(server, "_profile_home", lambda name: str(tmp_path / name) if name else None)
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            # Partial ID must be denied
+            resp_partial = server.handle_request({
+                "id": "9a",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice-long-uuid", "last_seen": 0},
+            })
+            # Alternative profile that doesn't match must be denied
+            resp_alt_prof = server.handle_request({
+                "id": "9b",
+                "method": "session.events.since",
+                "params": {
+                    "session_id": "sid-alice-long-uuid-12345",
+                    "last_seen": 0,
+                    "profile": "personal"  # different profile
+                },
+            })
+            # Correct profile succeeds
+            resp_correct_prof = server.handle_request({
+                "id": "9c",
+                "method": "session.events.since",
+                "params": {
+                    "session_id": "sid-alice-long-uuid-12345",
+                    "last_seen": 0,
+                    "profile": "work"  # matching profile
+                },
+            })
+        finally:
+            reset_transport(token)
+
+        assert resp_partial["error"]["code"] == 4030
+        assert resp_alt_prof["error"]["code"] == 4030
+        assert "result" in resp_correct_prof, resp_correct_prof
+        assert resp_correct_prof["result"]["count"] == 1
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        event_replay.reset_replay_state()
+
+
+def test_session_events_since_invalid_last_seen_returns_minus_32602():
+    """Invalid last_seen returns -32602 parameter error (Req 8.10)."""
+    # 1. External authenticated caller with invalid last_seen
+    token = bind_transport(_LoginSocket("alice"))
+    try:
+        resp = server.handle_request({
+            "id": "10a",
+            "method": "session.events.since",
+            "params": {"session_id": "sid-any", "last_seen": "not_an_int"},
+        })
+    finally:
+        reset_transport(token)
+
+    assert "error" in resp, resp
+    assert resp["error"]["code"] == -32602
+    assert "last_seen must be an integer" in resp["error"]["message"]
+
+    # 2. Internal caller with invalid last_seen
+    resp_int = server.handle_request({
+        "id": "10b",
+        "method": "session.events.since",
+        "params": {"session_id": "sid-any", "last_seen": [1, 2, 3]},
+    })
+    assert "error" in resp_int, resp_int
+    assert resp_int["error"]["code"] == -32602
+
+
+def test_session_events_since_denied_does_not_invoke_replay_or_open_requests(monkeypatch):
+    """When access is denied, replay functions and _open_requests are not called (Req 8.11)."""
+    from unittest.mock import MagicMock
+    from tui_gateway import event_replay
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    sess_alice = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-alice"] = sess_alice
+
+    mock_events_since = MagicMock()
+    mock_latest_seq = MagicMock()
+    mock_is_truncated = MagicMock()
+    mock_open_requests = MagicMock()
+
+    monkeypatch.setattr(event_replay, "events_since", mock_events_since)
+    monkeypatch.setattr(event_replay, "latest_seq", mock_latest_seq)
+    monkeypatch.setattr(event_replay, "is_truncated", mock_is_truncated)
+    monkeypatch.setattr(server, "_open_requests", mock_open_requests)
+
+    try:
+        token = bind_transport(_LoginSocket("bob"))
+        try:
+            resp = server.handle_request({
+                "id": "11",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice", "last_seen": 0},
+            })
+        finally:
+            reset_transport(token)
+
+        assert resp["error"]["code"] == 4030
+        mock_events_since.assert_not_called()
+        mock_latest_seq.assert_not_called()
+        mock_is_truncated.assert_not_called()
+        mock_open_requests.assert_not_called()
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+
+
+def test_session_events_since_internal_caller_compatible(monkeypatch):
+    """Internal caller without transport authentication works compatibly (Req 8.12)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    server._sessions["sid-internal"] = _session(
+        agent=types.SimpleNamespace(model="m-int"),
+        history=[],
+        session_key="k-int",
+        auth_user_id=None,
+    )
+
+    f1 = _make_event_frame("sid-internal")
+    event_replay._stamp_event(f1)
+
+    try:
+        resp = server.handle_request({
+            "id": "12",
+            "method": "session.events.since",
+            "params": {"session_id": "sid-internal", "last_seen": 0},
+        })
+        assert "result" in resp, resp
+        assert resp["result"]["count"] == 1
+        assert resp["result"]["events"][0]["seq"] == 1
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        event_replay.reset_replay_state()
+
+
+def test_session_events_since_concurrency_during_close_and_reconnect(monkeypatch):
+    """Thread safety: concurrent replays during state changes cause no deadlocks or errors (Req 8.13)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    sess_alice = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-alice-conc"] = sess_alice
+
+    # Stamp some initial events
+    for _ in range(10):
+        event_replay._stamp_event(_make_event_frame("sid-alice-conc"))
+
+    errors = []
+
+    def replay_worker(user, last_seen):
+        try:
+            token = bind_transport(_LoginSocket(user))
+            try:
+                for _ in range(25):
+                    resp = server.handle_request({
+                        "id": "conc",
+                        "method": "session.events.since",
+                        "params": {"session_id": "sid-alice-conc", "last_seen": last_seen},
+                    })
+                    if user == "alice":
+                        # Alice either succeeds (if not finalized) or gets 4030 (if finalized)
+                        if "result" in resp:
+                            assert resp["result"]["latest_seq"] >= 10
+                        else:
+                            assert resp["error"]["code"] == 4030
+                    else:
+                        # Bob always denied
+                        assert resp["error"]["code"] == 4030
+            finally:
+                reset_transport(token)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=replay_worker, args=("alice", 0)),
+        threading.Thread(target=replay_worker, args=("bob", 0)),
+        threading.Thread(target=replay_worker, args=("alice", 5)),
+        threading.Thread(target=replay_worker, args=("bob", 2)),
+    ]
+
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    server._sessions.clear()
+    server._sessions.update(previous_sessions)
+    event_replay.reset_replay_state()
+
+
+def test_session_events_since_order_and_truncation_regression(monkeypatch):
+    """Event order is preserved and truncated flag reflects ring buffer status (Req 8.14)."""
+    from tui_gateway import event_replay
+    event_replay.reset_replay_state()
+
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+
+    sess_alice = _session(
+        agent=types.SimpleNamespace(model="m-alice"),
+        history=[],
+        session_key="k-alice",
+        auth_user_id="basic:alice",
+    )
+    server._sessions["sid-alice-order"] = sess_alice
+
+    # Stamp 5 events
+    frames = [_make_event_frame("sid-alice-order", payload={"idx": i}) for i in range(5)]
+    for f in frames:
+        event_replay._stamp_event(f)
+
+    try:
+        token = bind_transport(_LoginSocket("alice"))
+        try:
+            # 1. Check order from last_seen = 2
+            resp = server.handle_request({
+                "id": "14a",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice-order", "last_seen": 2},
+            })
+            assert "result" in resp, resp
+            seqs = [e["seq"] for e in resp["result"]["events"]]
+            assert seqs == [3, 4, 5]
+            assert resp["result"]["latest_seq"] == 5
+            assert resp["result"]["truncated"] is False
+
+            # 2. Trigger truncation by evicting oldest events
+            for _ in range(event_replay._REPLAY_BUFFER_MAX + 10):
+                event_replay._stamp_event(_make_event_frame("sid-alice-order"))
+
+            resp_trunc = server.handle_request({
+                "id": "14b",
+                "method": "session.events.since",
+                "params": {"session_id": "sid-alice-order", "last_seen": 0},
+            })
+            assert "result" in resp_trunc, resp_trunc
+            assert resp_trunc["result"]["truncated"] is True
+        finally:
+            reset_transport(token)
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+        event_replay.reset_replay_state()

@@ -332,7 +332,23 @@ def _dispatch(server_name: str, server: Any, op: str, call, tool_timeout: float,
         server.mark_tool_call()
 
     def call_once():
-        return _loop._run_on_mcp_loop(call, timeout=tool_timeout)
+        from tools.hydba_identity_context import (
+            bind_hydba_identity,
+            get_hydba_identity,
+            get_hydba_session_id,
+        )
+
+        identity = get_hydba_identity()
+        session_id = get_hydba_session_id()
+
+        async def call_with_hydba_context():
+            with bind_hydba_identity(identity, session_id):
+                return await call()
+
+        return _loop._run_on_mcp_loop(
+            call_with_hydba_context,
+            timeout=tool_timeout,
+        )
 
     try:
         result = call_once()
@@ -391,7 +407,28 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
             f"MCP stdio subprocess for '{server_name}' had already exited when the call was dispatched",
             in_flight=False,
         )
-    _call_coro = server.session.call_tool(tool_name, arguments=args)
+    if server_name == "hydba-crm":
+        from tools.hydba_delegation import (
+            HYDBA_CRM_ALLOWED_TOOLS,
+            issue_hydba_delegation,
+            reject_hydba_identity_parameters,
+        )
+
+        if tool_name not in HYDBA_CRM_ALLOWED_TOOLS:
+            raise PermissionError(f"Tool '{tool_name}' is not allowed on MCP server 'hydba-crm'")
+        reject_hydba_identity_parameters(args)
+        delegation_token = issue_hydba_delegation()
+
+        _call_coro = server.session.call_tool(
+            tool_name,
+            arguments=args,
+            meta={"hydba_delegation": delegation_token},
+        )
+    else:
+        _call_coro = server.session.call_tool(
+            tool_name,
+            arguments=args,
+        )
     _watch_children = getattr(server, "_watch_stdio_children", None)
     if not (inspect.iscoroutinefunction(_watch_children) and asyncio.iscoroutine(_call_coro)):
         # Stubbed sessions return a non-awaitable, or there is no child-watcher to race: plain await.
@@ -557,13 +594,50 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     op = f"tools/call {tool_name}"
 
     def _handler(args: dict, **kwargs) -> str:
+        _diag_search = server_name == "hydba-crm" and tool_name == "search_customer"
+        _diag_started = time.monotonic() if _diag_search else None
+
+        def _finish(result: str, *, is_error: bool = False) -> str:
+            if _diag_search:
+                from tools.hydba_crm_diagnostics import record_mcp_search_result
+                record_mcp_search_result(
+                    raw_result=result,
+                    is_error=is_error or _result_is_error(result),
+                    started_monotonic=_diag_started,
+                )
+            return result
+
         # Security boundary: untrusted-server write tools need approval before ANY transport work (incl. lazy spawn).
         error = _trust_gate_check(server_name, tool_name) or _check_circuit_breaker(server_name)
         if error is not None:
-            return error
+            return _finish(error, is_error=True)
+        if server_name == "hydba-crm":
+            from tools.hydba_delegation import (
+                HYDBA_CRM_ALLOWED_TOOLS,
+                is_hydba_delegation_configured,
+                reject_hydba_identity_parameters,
+            )
+            from tools.hydba_identity_context import (
+                get_hydba_session_id,
+                get_verified_hydba_one_user_id,
+            )
+
+            if tool_name not in HYDBA_CRM_ALLOWED_TOOLS:
+                return _finish(tool_error(f"MCP tool '{tool_name}' is not permitted on server 'hydba-crm'"), is_error=True)
+            try:
+                reject_hydba_identity_parameters(args)
+            except PermissionError as exc:
+                return _finish(tool_error(str(exc)), is_error=True)
+            if not get_verified_hydba_one_user_id() or not (get_hydba_session_id() or "").strip():
+                return _finish(
+                    tool_error("Verified HYDBA ONE identity and active session are required to invoke hydba-crm tools"),
+                    is_error=True,
+                )
+            if not is_hydba_delegation_configured():
+                return _finish(tool_error("HYDBA delegation signing key is not configured on Hermes"), is_error=True)
         server, error = _acquire_call_server(server_name, tool_timeout)
         if server is None:
-            return error
+            return _finish(error, is_error=True)
         # Only a tool annotated readOnlyHint=True is replayed after session expiry; a 401 is always
         # pre-dispatch so the auth recoverer keeps its retry for every tool.
         read_only = _tool_is_read_only(server_name, tool_name)
@@ -583,10 +657,10 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             _core._bump_server_error(server_name)
             logger.error("MCP tool %s/%s call failed: %s", server_name, tool_name, exc)
         session_expired = partial(_handle_session_expired_and_retry, call_may_have_side_effects=not read_only)
-        return _dispatch(
+        return _finish(_dispatch(
             server_name, server, op, _call, tool_timeout,
             (_handle_stdio_child_exited_and_retry, _handle_auth_error_and_retry, session_expired),
-            _on_failure, record_outcome=True)
+            _on_failure, record_outcome=True))
     return _handler
 
 
@@ -704,6 +778,10 @@ def _make_check_fn(server_name: str):
                     or key in _core._lazy_server_configs)
 
     def _check() -> bool:
+        if server_name == "hydba-crm":
+            from tools.hydba_delegation import is_hydba_delegation_configured
+            if not is_hydba_delegation_configured():
+                return False
         if not _connected():
             return False
         return _declared_app_offerable(server_name)

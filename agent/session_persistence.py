@@ -37,6 +37,7 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
     "_pre_verify_synthetic",
     "_kanban_stop_synthetic",  # kanban worker stop-guard
     "_dropped_toolcall_nudge",  # internal retry instruction; must not replay as user context
+    "_hydba_crm_guard_synthetic",  # HYDBA CRM verification nudge pair; never persisted
 )
 
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}

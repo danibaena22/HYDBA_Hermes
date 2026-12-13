@@ -450,10 +450,14 @@ def _announce_session_reclaimed(session: dict, end_reason: str) -> None:
     if end_reason not in _RECLAIM_END_REASONS:
         return
     try:
-        _broadcast_global_event("session.reclaimed", {
-            "session_id": str(session.get("_sid") or ""),
-            "stored_session_id": str(session.get("session_key") or ""),
-            "reason": end_reason})
+        owner_token = _broadcast_owner_scope.set(_session_auth_user_id(session))
+        try:
+            _broadcast_global_event("session.reclaimed", {
+                "session_id": str(session.get("_sid") or ""),
+                "stored_session_id": str(session.get("session_key") or ""),
+                "reason": end_reason})
+        finally:
+            _broadcast_owner_scope.reset(owner_token)
     except Exception:
         logger.debug("session.reclaimed broadcast failed", exc_info=True)
 
