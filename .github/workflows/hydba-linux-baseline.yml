@@ -1,0 +1,64 @@
+name: HYDBA Linux baseline comparison
+
+on:
+  push:
+    branches: [ci/hydba-linux-baseline]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Five Python checks on ${{ matrix.revision }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - revision: develop
+            sha: 567cac5eae517ec96f13db398e93faa39d09deb8
+          - revision: PR-2
+            sha: 67e6837e96405472131fc3916251e7db66599885
+    steps:
+      - name: Check out the revision under test
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          version: "0.9.28"
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Set up Python and install the full CI dependency set
+        run: |
+          uv python install 3.11
+          uv sync --locked --python 3.11 --extra all --extra dev --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web
+
+      - name: Run the five failing tests
+        env:
+          HERMES_TEST_WORKERS: "2"
+        run: |
+          source .venv/bin/activate
+          files=(
+            tests/hermes_cli/test_session_recovery_lost_and_found.py
+            tests/hermes_cli/test_web_server.py
+            tests/plugins/image_gen/test_openrouter_compat_provider.py
+            tests/plugins/model_providers/test_commandcode_profile.py
+          )
+          tests=(
+            test_unreadable_schema_without_cli_names_the_sqlite3_requirement
+            test_vendor_slug_switches_off_non_aggregator_provider
+            test_context_length_override_survives_provider_switch
+            test_catalog_models_are_offered_only_by_openrouter
+            test_resolve_provider_full
+          )
+          files_arg="$(IFS=:; printf '%s' "${files[*]}")"
+          printf -v pattern '%s or ' "${tests[@]}"
+          scripts/run_tests.sh --files "$files_arg" --file-retries 0 -- -k "${pattern% or }"
