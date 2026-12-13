@@ -20,7 +20,7 @@ Responsibilities:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import re
 from typing import Any, Optional
@@ -1016,6 +1016,62 @@ def _format_pending_confirmation_prompt(obs: CrmSearchObservation) -> str:
     )
 
 
+def _asks_about_candidate(text: str, customer: Mapping[str, Any]) -> bool:
+    name = str(customer.get("name") or "").strip()
+    card_code = customer.get("card_code")
+    code = ""
+    if isinstance(card_code, str) and card_code.strip():
+        code = rf"(?:\s*\((?:código SAP\s+)?{re.escape(card_code.strip())}\))?"
+    question = text.replace("**", "").strip()
+    return bool(name and re.search(rf"\bTe refieres a {re.escape(name)}{code}\?$", question, re.I))
+
+
+def confirmed_hydba_customer_reply(
+    agent: Any, messages: Sequence[Mapping[str, Any]],
+) -> Optional[str]:
+    """Answer a standalone yes to the preceding CRM candidate question."""
+    if not is_hydba_one_agent(agent):
+        return None
+
+    turns = [
+        (idx, msg) for idx, msg in enumerate(messages)
+        if not _is_synthetic_row(msg)
+        and msg.get("role") in {"user", "assistant"}
+        and not msg.get("tool_calls")
+        and msg.get("display_kind") not in {"personality_switch", "model_switch"}
+    ]
+    if turns and turns[-1][1].get("role") == "assistant":
+        turns.pop()  # The response guard can also run after the reply was appended.
+    if len(turns) < 3:
+        return None
+    (prior_user_idx, prior_user), (prompt_idx, prompt), (_, user) = turns[-3:]
+    if (
+        prior_user.get("role") != "user"
+        or prompt.get("role") != "assistant"
+        or user.get("role") != "user"
+        or not re.fullmatch(r"[¡!]?s[ií][.!…]*", clean_user_utterance(user.get("content")), re.I)
+    ):
+        return None
+
+    observations = extract_search_customer_observations(messages[:prompt_idx])
+    if not observations:
+        return None
+    obs = observations[-1]
+    if (
+        obs.turn_user_idx != prior_user_idx
+        or obs.status != "multiple_matches"
+        or obs.resolved
+        or len(obs.candidates) != 1
+    ):
+        return None
+
+    customer = obs.candidates[0]
+    if not _asks_about_candidate(_flatten_content(prompt.get("content")), customer):
+        return None
+
+    return _format_resolved_customer_summary(replace(obs, customer=customer))
+
+
 def _format_error_status(obs: CrmSearchObservation) -> str:
     query_label = f" para «{obs.query}»" if obs.query else ""
     if obs.error_code in {"PERMISSION_DENIED", "CUSTOMER_OUTSIDE_PORTFOLIO"}:
@@ -1043,6 +1099,10 @@ def enforce_hydba_crm_response_integrity(
     text = final_response.strip()
     if not text:
         return final_response
+
+    confirmed_reply = confirmed_hydba_customer_reply(agent, messages)
+    if confirmed_reply is not None:
+        return confirmed_reply
 
     state = resolve_hydba_crm_turn_state(messages)
     obs = state.active_observation
@@ -1111,6 +1171,8 @@ def enforce_hydba_crm_response_integrity(
             asks_confirmation = bool(_CONFIRMATION_PROMPT_RE.search(text)) and not bool(
                 _PREMATURE_RESOLUTION_RE.search(text)
             )
+            if len(obs.candidates) == 1:
+                asks_confirmation = asks_confirmation and _asks_about_candidate(text, obs.candidates[0])
             if has_invalid_code or not asks_confirmation or is_unverified_search_progress_reply(text):
                 return _format_pending_confirmation_prompt(obs)
             return final_response

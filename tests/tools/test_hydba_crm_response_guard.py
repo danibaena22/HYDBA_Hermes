@@ -548,6 +548,59 @@ def test_pending_bv_and_multiple_candidates_require_confirmation_and_block_inven
     )
 
 
+def test_confirming_abina_returns_customer_without_dispatching_create_visit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hermes_rsa_key_path: Path,
+) -> None:
+    search_calls = []
+
+    def search(args: dict[str, Any], **kwargs: Any) -> str:
+        search_calls.append(args)
+        return _mcp_rendered_search_payload({
+            "status": "multiple_matches",
+            "resolved": False,
+            "query": "AVINA",
+            "match_type": "approximate_name",
+            "candidates": [{"customer_id": 183, "name": "ABINA, S. L.", "card_code": "C000183"}],
+        })
+
+    scripted = [
+        _mock_openai_response(tool_calls=[{
+            "id": "call_abina",
+            "name": CANONICAL_SEARCH_CUSTOMER_NAME,
+            "arguments": {"query": "AVINA"},
+        }]),
+        _mock_openai_response(content="¿Te refieres a ABINA, S. L. (código SAP C000183)?"),
+        _mock_openai_response(tool_calls=[{
+            "id": "call_unrequested_visit",
+            "name": "mcp_hydba_crm_create_visit",
+            "arguments": {"customer_id": 183},
+        }]),
+    ]
+
+    try:
+        agent, client = _build_hydba_agent(
+            monkeypatch, tmp_path, hermes_rsa_key_path, scripted, tool_handler=search,
+        )
+        lookup = agent.run_conversation("Busca el cliente AVINA")
+        assert "¿Te refieres a ABINA" in lookup["final_response"]
+        reply = agent.run_conversation(
+            f"{VOICE_LIVE_TURN_NOTE}\n\nSí.",
+            conversation_history=lookup["messages"],
+            persist_user_message="Sí.",
+        )
+    finally:
+        registry.deregister(CANONICAL_SEARCH_CUSTOMER_NAME)
+
+    assert reply["completed"]
+    assert "ABINA, S. L." in reply["final_response"]
+    assert "ID 183, código SAP C000183" in reply["final_response"]
+    assert reply["messages"][-1]["content"] == reply["final_response"]
+    assert len(search_calls) == 1
+    assert len(client.calls) == 2  # The response proposing create_visit was never requested.
+
+
 def test_tool_call_bridge_nudge_non_hydba_isolation_and_stream_buffering() -> None:
     """Verify deferred `tool_call` nudge generation, non-HYDBA session isolation, and stream buffering."""
     deferred_agent = SimpleNamespace(
