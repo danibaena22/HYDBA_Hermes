@@ -18,8 +18,8 @@ jobs:
         include:
           - revision: develop
             sha: 567cac5eae517ec96f13db398e93faa39d09deb8
-          - revision: PR-2
-            sha: 67e6837e96405472131fc3916251e7db66599885
+          - revision: fix-linux-ci-baseline
+            sha: 523d66a1c6b03af11abd46c9f4811f40faff1939
     steps:
       - name: Check out the revision under test
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
