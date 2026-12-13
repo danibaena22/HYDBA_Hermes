@@ -784,9 +784,11 @@ class TestImageApiSurface:
         assert result["error_type"] == "auth_error"
         assert "_retryable" not in result
 
-    def test_catalog_models_are_offered_only_by_openrouter(self):
+    def test_catalog_models_are_offered_only_by_openrouter(self, monkeypatch):
+        """Only OpenRouter advertises the dedicated Image API fallback catalog."""
         from plugins.image_gen.openrouter import _IMAGE_API_MODELS, _build_providers
 
+        monkeypatch.setattr("plugins.image_gen.openrouter._fetch_catalog", lambda *args, **kwargs: [])
         by_name = {p.name: p for p in _build_providers()}
         openrouter_ids = {m["id"] for m in by_name["openrouter"].list_models()}
         nous_ids = {m["id"] for m in by_name["nous"].list_models()}

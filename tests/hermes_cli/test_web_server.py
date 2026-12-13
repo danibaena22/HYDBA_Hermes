@@ -3264,7 +3264,13 @@ class TestDenormalizeProviderSwitch:
     model string changes to one served by a different provider, the saved
     provider must follow it (issue #14058)."""
 
-    def test_vendor_slug_switches_off_non_aggregator_provider(self):
+    @pytest.fixture
+    def openrouter_model_catalog(self, monkeypatch):
+        model_id = "google/gemini-2.5-flash"
+        monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda *args, **kwargs: [model_id])
+        return model_id
+
+    def test_vendor_slug_switches_off_non_aggregator_provider(self, openrouter_model_catalog):
         """ollama-local + a vendor/model slug → switch to openrouter and drop
         the stale local base_url (the issue's exact repro)."""
         from hermes_cli.web_server_config import _denormalize_config_from_web
@@ -3281,16 +3287,16 @@ class TestDenormalizeProviderSwitch:
         })
 
         with _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"):
-            result = _denormalize_config_from_web({"model": "google/gemini-2.5-flash"})
+            result = _denormalize_config_from_web({"model": openrouter_model_catalog})
         model = result["model"]
         assert model["provider"] == "openrouter"
-        assert model["default"] == "google/gemini-2.5-flash"
+        assert model["default"] == openrouter_model_catalog
         # The old ollama-local endpoint must not carry over to openrouter (the switch resolves
         # the aggregator's own endpoint instead of leaving the field blank or stale).
         assert model.get("base_url") != "http://localhost:11434/v1"
 
 
-    def test_context_length_override_survives_provider_switch(self):
+    def test_context_length_override_survives_provider_switch(self, openrouter_model_catalog):
         """An explicit context-length override must persist alongside a
         provider switch."""
         from hermes_cli.web_server_config import _denormalize_config_from_web
@@ -3301,7 +3307,7 @@ class TestDenormalizeProviderSwitch:
 
         with _patch("hermes_cli.models_detect.provider_has_credentials", lambda p: p == "openrouter"):
             result = _denormalize_config_from_web({
-                "model": "google/gemini-2.5-flash",
+                "model": openrouter_model_catalog,
                 "model_context_length": 128000,
             })
         model = result["model"]
