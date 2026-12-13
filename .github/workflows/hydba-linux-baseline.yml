@@ -9,22 +9,14 @@ permissions:
 
 jobs:
   compare:
-    name: Five Python checks on ${{ matrix.revision }}
+    name: Comprobación de la PR 2 integrada
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - revision: develop
-            sha: 567cac5eae517ec96f13db398e93faa39d09deb8
-          - revision: fix-linux-ci-baseline
-            sha: 523d66a1c6b03af11abd46c9f4811f40faff1939
     steps:
       - name: Check out the revision under test
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ matrix.sha }}
+          ref: 502b03f3681d66a1cd38050566d2fbb558a3af5d
           persist-credentials: false
 
       - name: Install uv
@@ -41,7 +33,7 @@ jobs:
           uv python install 3.11
           uv sync --locked --python 3.11 --extra all --extra dev --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web
 
-      - name: Run the five failing tests
+      - name: Run the five baseline tests
         env:
           HERMES_TEST_WORKERS: "2"
         run: |
@@ -62,3 +54,10 @@ jobs:
           files_arg="$(IFS=:; printf '%s' "${files[*]}")"
           printf -v pattern '%s or ' "${tests[@]}"
           scripts/run_tests.sh --files "$files_arg" --file-retries 0 -- -k "${pattern% or }"
+
+      - name: Run CRM and WebSocket regressions
+        env:
+          HERMES_TEST_WORKERS: "2"
+        run: |
+          source .venv/bin/activate
+          scripts/run_tests.sh --files tests/tools/test_hydba_crm_response_guard.py:tests/tui_gateway/test_ws_orphan_races.py
