@@ -20,7 +20,7 @@ logger = logging.getLogger("agent.conversation_loop")
 # Ephemeral retry scaffolding rows popped before the final answer becomes durable.
 _EPHEMERAL_SCAFFOLDING_FLAGS = (
     "_thinking_prefill", "_empty_recovery_synthetic", "_empty_terminal_sentinel",
-    "_dropped_toolcall_nudge",
+    "_dropped_toolcall_nudge", "_hydba_crm_guard_synthetic",
 )
 
 
@@ -306,12 +306,20 @@ def finish_text_response(
     # the stored/replayed transcript (#44239). finalize_turn reads the recorded outcome; like
     # there, an interrupted turn keeps the raw text.
     from agent.turn_finalizer import apply_llm_output_transform
+    from tools.hydba_crm_response_guard import enforce_hydba_crm_response_integrity
     _transformed = False
+    _crm_guarded = False
     if not getattr(agent, "_interrupt_requested", False):
+        _grounded_response = enforce_hydba_crm_response_integrity(
+            agent, final_response, messages=messages,
+        )
+        if _grounded_response != final_response:
+            final_response = _grounded_response
+            _crm_guarded = True
         final_response, _transformed, _ = apply_llm_output_transform(
             agent, final_response, turn_id=getattr(agent, "_current_turn_id", "") or "", logger=logger,
         )
-    if _transformed:
+    if _transformed or _crm_guarded:
         if _promoted:
             final_msg["api_content"] = final_response
         else:

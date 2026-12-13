@@ -181,7 +181,20 @@ def _ws_host_origin_reason(ws: "WebSocket") -> Optional[str]:
     origin = ws.headers.get("origin", "")
     if not origin:
         return None
+    auth_identity = getattr(ws, "_hermes_auth_identity", None)
+    auth_provider = auth_identity.get("provider", "") if isinstance(auth_identity, dict) else ""
     parsed = urllib.parse.urlparse(origin)
+    if auth_provider == "hydba-one":
+        from hermes_cli.dashboard_auth.hydba_one import is_allowed_hydba_one_origin
+        if is_allowed_hydba_one_origin(origin):
+            return None
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.netloc
+            and _is_accepted_host(parsed.netloc, bound_host, trusted_public_hosts)
+        ):
+            return None
+        return f"origin_mismatch origin={origin} bound={bound_host}"
     if parsed.scheme not in {"http", "https"}:
         return None
     if not parsed.netloc or not _is_accepted_host(parsed.netloc, bound_host, trusted_public_hosts):

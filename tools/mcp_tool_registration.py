@@ -152,6 +152,8 @@ def _select_utility_schemas(server_name: str, server: "MCPServerTask", config: d
     capabilities. ``initialize_result.capabilities`` is the truth (sub-object non-None iff the
     family is served); without it fall back to the legacy session-method check, which never
     filters anything since ClientSession defines all four methods."""
+    if server_name == "hydba-crm":
+        return []
     tools_filter = config.get("tools") or {}
     enabled = {f: _parse_boolish(tools_filter.get(f), default=True) for f in ("resources", "prompts")}
     advertised = getattr(getattr(server, "initialize_result", None), "capabilities", None)
@@ -221,8 +223,13 @@ def _make_tool_filter(name: str, config: dict) -> Callable[[str], bool]:
     include_set = _normalize_name_filter(include_raw, f"mcp_servers.{name}.tools.include")
     exclude_set = _normalize_name_filter(tools_filter.get("exclude"), f"mcp_servers.{name}.tools.exclude")
     if isinstance(include_raw, (str, list, tuple, set)):
-        return lambda tool_name: matches_name_filter(tool_name, include_set)
-    return lambda tool_name: not (exclude_set and matches_name_filter(tool_name, exclude_set))
+        base_filter = lambda tool_name: matches_name_filter(tool_name, include_set)
+    else:
+        base_filter = lambda tool_name: not (exclude_set and matches_name_filter(tool_name, exclude_set))
+    if name == "hydba-crm":
+        from tools.hydba_delegation import HYDBA_CRM_ALLOWED_TOOLS
+        return lambda tool_name: tool_name in HYDBA_CRM_ALLOWED_TOOLS and base_filter(tool_name)
+    return base_filter
 
 
 def _cached_tools(raws: Iterable[Any]) -> List[SimpleNamespace]:
@@ -535,7 +542,8 @@ def _register_from_cache_sync(name: str, config: dict, entry: dict) -> List[str]
     cached_tools = _cached_tools(tools_from_cache_entry(entry))
     _record_tool_trust_metadata(name, config, cached_tools)
     candidates = _tool_candidates(name, cached_tools, _make_tool_filter(name, config), tool_timeout)
-    candidates += _utility_candidates(name, utility_tools_from_cache_entry(entry), tool_timeout)
+    if name != "hydba-crm":
+        candidates += _utility_candidates(name, utility_tools_from_cache_entry(entry), tool_timeout)
     registered = _register_candidates(
         name, candidates, check_fn=_make_check_fn(name), scope=_core._mcp_registry_scope, lazy=True)
     if registered:

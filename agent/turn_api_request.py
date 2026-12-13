@@ -164,6 +164,9 @@ def build_api_request(
     if env_var_enabled("HERMES_DUMP_REQUESTS"):
         agent._dump_api_request_debug(api_kwargs, reason="preflight")
 
+    from tools.hydba_crm_diagnostics import log_api_request
+    log_api_request(agent, api_kwargs=api_kwargs, api_call_count=api_call_count)
+
     # Private to the in-process MoA facade; added after middleware/hooks/debug dumps so
     # none serializes it into the provider payload. Re-read the live client:
     # rotation/fallback/cleanup rebuild agent.client between attempts; a native OpenAI
