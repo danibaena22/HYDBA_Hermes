@@ -401,6 +401,16 @@ def _after_complete_turn(sid: str, session: dict, st: _TurnRun, raw: Any) -> Non
             logger.info("Dropping pending title for session %s: %s", _session_key, exc)
         except Exception:
             pass  # transient DB failure — keep pending_title for retry
+    # When HYDBA CRM stream buffering withheld deltas until grounding settled, deliver the
+    # verified final reply to streaming TTS once before _finish_turn sends the sentinel.
+    if (
+        st.tts_queue is not None
+        and (st.buffered_hydba_crm_stream or getattr(st.agent, "_hydba_crm_buffer_stream", False))
+        and isinstance(raw, str)
+        and raw.strip()
+        and not getattr(st.agent, "_mute_notification_reply", False)
+    ):
+        st.tts_queue.put(raw)
     # Voice fallback when the streaming pipeline couldn't start (tts_queue already spoke
     # everything otherwise); barge-aware.
     if st.tts_queue is None and isinstance(raw, str) and raw.strip() and _voice_tts_enabled():
@@ -484,6 +494,7 @@ class _TurnRun:
     scopes: _TurnScopes = dataclasses.field(default_factory=_TurnScopes)
     result: Any = None  # read after the finally for leftover /steer
     tts_queue: Any = None
+    buffered_hydba_crm_stream: bool = False
     thinking_started: bool = False
     history: list = dataclasses.field(default_factory=list)
     history_version: int = 0
@@ -629,9 +640,15 @@ def _invoke_agent(
     # could still resolve to a silence marker ("NO"->"NO_REPLY"), so a bare marker is never
     # shown and then retracted (the client keeps streamed text when message.complete is "").
     hold = {"buf": "", "held": ""} if _is_bot_mode_session(session) else None
+    from tools.hydba_crm_response_guard import should_buffer_hydba_crm_stream
+    buffer_hydba_crm_deltas = should_buffer_hydba_crm_stream(agent, prompt, st.history)
+    st.buffered_hydba_crm_stream = buffer_hydba_crm_deltas
 
     def _stream(delta):
         if getattr(agent, "_mute_notification_reply", False):
+            return
+        if buffer_hydba_crm_deltas or getattr(agent, "_hydba_crm_buffer_stream", False):
+            st.buffered_hydba_crm_stream = True
             return
         if hold is not None and isinstance(delta, str):
             from gateway.response_filters import is_partial_silence_marker
@@ -653,6 +670,9 @@ def _invoke_agent(
     # by the desktop as its own segment instead of being lost to message.complete.
     def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
         if getattr(agent, "_mute_notification_reply", False):
+            return
+        if buffer_hydba_crm_deltas or getattr(agent, "_hydba_crm_buffer_stream", False):
+            st.buffered_hydba_crm_stream = True
             return
         _emit("message.interim", sid, {"text": text, "already_streamed": already_streamed})
     agent.interim_assistant_callback = (

@@ -1246,6 +1246,13 @@ def _(rid, params: dict) -> dict:
         session = _approval_respond_session_fallback(params)
         if session is None:
             return err
+        caller = current_transport()
+        caller_id = _transport_auth_user_id(caller)
+        is_external = bool(caller_id) or _is_external_ws_transport(caller)
+        if is_external:
+            owner_id = _session_auth_user_id(session)
+            if not caller_id or not owner_id or owner_id != caller_id:
+                return _err(rid, 4030, "session access denied")
     return _approval_reply(
         rid, "resolved",
         lambda a: a.resolve_gateway_approval(

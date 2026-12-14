@@ -2434,7 +2434,12 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
             if skip_tool_execution_middleware:
                 dispatch_kwargs["skip_tool_execution_middleware"] = True
             import model_tools
-            return model_tools.handle_function_call(function_name, next_args, effective_task_id, **dispatch_kwargs)
+            from tools.hydba_identity_context import bind_hydba_identity
+            with bind_hydba_identity(
+                getattr(agent, "_user_id", None),
+                getattr(agent, "session_id", None) or effective_task_id,
+            ):
+                return model_tools.handle_function_call(function_name, next_args, effective_task_id, **dispatch_kwargs)
     if skip_tool_execution_middleware:
         return _execute(function_args)
     from hermes_cli.middleware import run_tool_execution_middleware

@@ -43,12 +43,22 @@ _GATE_PUBLIC_PREFIXES: tuple[str, ...] = (
     "/assets/", "/favicon.ico", "/ds-assets/", "/fonts/", "/fonts-terminal/")
 
 
+# Exact-matched routes that perform their own dedicated cryptographic bearer verification.
+_SELF_AUTHENTICATED_PATHS: frozenset[str] = frozenset({
+    "/api/auth/hydba-one/ws-ticket",
+    "/auth/hydba-one/ws-ticket",
+})
+
+
 def _path_is_public(path: str) -> bool:
     """:data:`PUBLIC_API_PATHS` (shared with the legacy middleware) matched exactly so
     ``/api/status`` never exposes ``/api/status/extension``; :data:`_GATE_PUBLIC_PREFIXES`
     prefix-matched."""
-    return path in PUBLIC_API_PATHS or any(
-        path == p or path.startswith(p) for p in _GATE_PUBLIC_PREFIXES)
+    return (
+        path in PUBLIC_API_PATHS
+        or path in _SELF_AUTHENTICATED_PATHS
+        or any(path == p or path.startswith(p) for p in _GATE_PUBLIC_PREFIXES)
+    )
 
 
 def _safe_next_target(request: Request) -> str:

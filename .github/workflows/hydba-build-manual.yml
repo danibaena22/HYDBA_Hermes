@@ -1,0 +1,103 @@
+name: HYDBA Manual Build and Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to build (defaults to the ref selected in GitHub Actions UI)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: hydba-build-manual-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_NAME: ghcr.io/danibaena22/hydba-hermes
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Resolve target commit SHA
+        id: target
+        run: |
+          set -euo pipefail
+          RESOLVED_SHA="$(git rev-parse HEAD)"
+          echo "sha=${RESOLVED_SHA}" >> "${GITHUB_OUTPUT}"
+          if [ "${RESOLVED_SHA}" != "${{ github.sha }}" ]; then
+            echo "extra_tag=${IMAGE_NAME}:${RESOLVED_SHA}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "extra_tag=" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+        with:
+          version: "0.9.28"
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Set up Python 3.11
+        uses: ./.github/actions/retry
+        with:
+          command: uv python install 3.11
+
+      - name: Install Python dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: uv sync --locked --python 3.11 --extra dev
+
+      - name: Run HYDBA ONE and MCP CRM integration tests
+        env:
+          HERMES_DISABLE_LAZY_INSTALLS: "1"
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+        run: |
+          source .venv/bin/activate
+          python -m pytest \
+            tests/tools/test_hydba_mcp_crm_integration.py \
+            tests/hermes_cli/test_hydba_one_ws_ticket.py \
+            tests/tui_gateway/test_hydba_one_multiuser_isolation.py \
+            tests/tui_gateway/test_session_authorization_step79.py \
+            tests/tui_gateway/test_session_events_stats_auth.py \
+            -v
+
+      - name: Log in to GHCR
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build and push HYDBA Hermes
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            HERMES_GIT_SHA=${{ steps.target.outputs.sha || github.sha }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ steps.target.outputs.extra_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -689,6 +689,18 @@ def unregister_live_transport(transport: Transport | None) -> None:
     _server_requests.forget(transport)
 
 
+_UNSET_BROADCAST_OWNER = object()
+_broadcast_owner_scope: contextvars.ContextVar[object] = contextvars.ContextVar(
+    "hermes_gateway_broadcast_owner_scope", default=_UNSET_BROADCAST_OWNER
+)
+
+
+def _is_external_ws_transport(transport: Any) -> bool:
+    """True when *transport* is a non-internal WebSocket transport."""
+    from tui_gateway.ws import WSTransport
+    return isinstance(transport, WSTransport) and not bool(getattr(transport, "internal", False))
+
+
 def _broadcast_global_event(event: str, payload: dict | None = None) -> None:
     """Fan a session-less, surface-global event (``skin.changed``) to every connected client — background
     emitters bottom out at stdio in ``write_json``'s ladder. No registered transports → ``_emit`` when stdout is the
@@ -700,6 +712,18 @@ def _broadcast_global_event(event: str, payload: dict | None = None) -> None:
             return _emit(event, "", payload)
         logger.debug("global-event broadcast dropped (no connected client) type=%s", event)
         return None
+    owner_scope = _broadcast_owner_scope.get()
+    if owner_scope is not _UNSET_BROADCAST_OWNER:
+        filtered: list[Transport] = []
+        for transport in targets:
+            t_uid = _transport_auth_user_id(transport)
+            t_ext = bool(t_uid) or _is_external_ws_transport(transport)
+            if owner_scope is not None:
+                if t_uid == owner_scope:
+                    filtered.append(transport)
+            elif not t_ext:
+                filtered.append(transport)
+        targets = filtered
     frame = _event_frame(event, "", payload)
     for transport in targets:
         try:
@@ -1146,22 +1170,36 @@ def _start_agent_build(sid: str, session: dict) -> None:
 
 
 def _sess_nowait(params, rid):
+    from tui_gateway.ws import WSTransport
+
+    transport = current_transport()
+    requester = _transport_auth_user_id(transport)
+    is_external = isinstance(transport, WSTransport) or requester is not None
+    if is_external and not requester:
+        return (None, _err(rid, 4030, "session access denied"))
+
     sid = params.get("session_id") or ""
     s = _sessions.get(sid)
-    if s:
-        return (s, None)
-    # Stale runtime id (reaped/evicted/TTL): the client should session.resume the STORED id. Logged so
-    # "message vanished" reads as "arrived and was rejected".
-    logger.warning("session-scoped RPC rejected: method=%s session_id=%r not in memory "
-                   # A session-scoped RPC hit a runtime id the gateway no longer holds (detached on WS
-                   # disconnect and orphan-reaped, LRU-evicted, or torn down after an idle TTL). The client
-                   # is expected to recover via session.resume on the STORED session id, but a plain
-                   # stale-id send leaves no trace anywhere when the resume never fires — every RPC in this
-                   # class returned a silent 4001. Log it so a "message vanished" report is diagnosable as
-                   # "request arrived and was rejected" instead of "request never arrived" (see #90428).
-                   "(detached/reaped runtime; client should resume the stored session), rid=%r",
-                   _current_rpc_method.get() or "?", sid, rid)
-    return (None, _err(rid, 4001, "session not found"))
+    if not s:
+        # Stale runtime id (reaped/evicted/TTL): the client should session.resume the STORED id. Logged so
+        # "message vanished" reads as "arrived and was rejected".
+        logger.warning("session-scoped RPC rejected: method=%s session_id=%r not in memory "
+                       # A session-scoped RPC hit a runtime id the gateway no longer holds (detached on WS
+                       # disconnect and orphan-reaped, LRU-evicted, or torn down after an idle TTL). The client
+                       # is expected to recover via session.resume on the STORED session id, but a plain
+                       # stale-id send leaves no trace anywhere when the resume never fires — every RPC in this
+                       # class returned a silent 4001. Log it so a "message vanished" report is diagnosable as
+                       # "request arrived and was rejected" instead of "request never arrived" (see #90428).
+                       "(detached/reaped runtime; client should resume the stored session), rid=%r",
+                       _current_rpc_method.get() or "?", sid, rid)
+        return (None, _err(rid, 4001, "session not found"))
+
+    if is_external:
+        owner = _session_auth_user_id(s)
+        if not owner or requester != owner:
+            return (None, _err(rid, 4030, "session access denied"))
+
+    return (s, None)
 
 
 def _sess(params, rid):

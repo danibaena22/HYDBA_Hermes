@@ -1081,11 +1081,15 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     from agent.oneshot_footprint import prune_oneshot_tools
     agent.tools = prune_oneshot_tools(agent.tools or [])
     from tools.connectors.turn import side_agent_tool_drops
-    drops = side_agent_tool_drops(agent)
+    from tools.hydba_delegation import hydba_crm_tool_drops
+    tool_names = {t["function"]["name"] for t in (agent.tools or [])}
+    drops = set(side_agent_tool_drops(agent)) | set(hydba_crm_tool_drops(agent, tool_names))
     if drops:
         agent.tools = [t for t in agent.tools if t["function"]["name"] not in drops]
 
     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
+    from tools.hydba_crm_diagnostics import log_agent_load_tools
+    log_agent_load_tools(agent, raw_tool_names=tool_names, dropped_names=drops)
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
     # owning a task.
@@ -2415,11 +2419,15 @@ def init_agent(
     _set_defaults(agent, _STREAM_STATE)
     _build_client(agent, api_key, base_url, fallback_model)
     _init_fallback_chain(agent, fallback_model)
-    _load_tools(agent, enabled_toolsets, disabled_toolsets)
+    # Initialize session_id before _load_tools so session-scoped tool gates
+    # (e.g. hydba_crm_tool_drops) see the resolved session_id on create and resume.
     _init_session_state(
         agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
         checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb,
     )
+    _load_tools(agent, enabled_toolsets, disabled_toolsets)
+    from tools.hydba_crm_diagnostics import log_agent_post_session_init
+    log_agent_post_session_init(agent)
 
     # Load config once for memory, skills, and compression sections
     try:

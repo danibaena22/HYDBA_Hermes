@@ -1535,6 +1535,7 @@ class SessionSessionsMixin:
     def delete_session(
         self, session_id: str, sessions_dir: Optional[Path] = None,
         expected_delete_ids: Optional[List[str]] = None,
+        expected_user_id: Optional[str] = None,
     ) -> bool:
         """Delete a session and its messages; delegate children cascade, branch/compression children
         are orphaned. *expected_delete_ids*: proceed only if parent + delegate cascade still equals that
@@ -1542,12 +1543,25 @@ class SessionSessionsMixin:
         removed_ids: List[str] = []
         expected_ids = set(expected_delete_ids) if expected_delete_ids is not None else None
         def _do(conn):
-            if conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone() is None:
+            row = conn.execute("SELECT user_id FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+            if row is None:
                 return False
+            if expected_user_id is not None:
+                actual_user = str(row["user_id"] or "").strip()
+                if not actual_user or actual_user != expected_user_id:
+                    return False
+            delegate_child_ids = _collect_delegate_child_ids(conn, [session_id])
             if expected_ids is not None and expected_ids != {
-                session_id, *_collect_delegate_child_ids(conn, [session_id])
+                session_id, *delegate_child_ids
             }:
                 return False
+            if expected_user_id is not None and delegate_child_ids:
+                for chunk in _id_chunks(delegate_child_ids):
+                    ph = _session_ids_placeholders(chunk)
+                    for c_row in conn.execute(f"SELECT user_id FROM sessions WHERE id IN ({ph})", chunk).fetchall():
+                        c_user = str(c_row["user_id"] or "").strip()
+                        if not c_user or c_user != expected_user_id:
+                            return False
             removed_ids.extend(_delete_delegate_children(conn, [session_id]))
             conn.execute(  # orphan remaining children (branches) so FK is satisfied
                 "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (session_id,),
